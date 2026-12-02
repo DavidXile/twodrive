@@ -21,6 +21,7 @@ use crate::cache_io::{
     sanitize_cache_name, unique_suffix, write_slice,
 };
 use crate::conflicts::record_upload_etag;
+use crate::directory_requests::{DirectoryReply, DirectoryRequests};
 use crate::hydration::{hydrate_generation, hydrate_record};
 use crate::inodes::{InodeTable, attr_for_record, file_type, root_attr, unlinked_file_attr};
 use crate::probes::{is_gio_metadata_probe, request_process_identity, should_defer_hydration};
@@ -36,6 +37,7 @@ pub struct TwoDriveFs<B: CloudBackend> {
     pub(crate) refresh_signal: Option<std::sync::mpsc::SyncSender<()>>,
     read_pool: ReadPool,
     directory_pool: ReadPool,
+    directory_requests: DirectoryRequests,
     directory_refresh: Option<Arc<crate::directory_refresh::DirectoryRefresh<B>>>,
     directory_events: std::sync::mpsc::Receiver<DirectoryEvent>,
     directory_sender: std::sync::mpsc::Sender<DirectoryEvent>,
@@ -84,6 +86,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             refresh_signal: None,
             read_pool: ReadPool::new(),
             directory_pool: ReadPool::new(),
+            directory_requests: DirectoryRequests::default(),
             directory_refresh,
             directory_sender,
             directory_events,
@@ -94,6 +97,11 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             next_fh: 1,
             directory_handles: HashMap::new(),
         })
+    }
+
+    pub fn with_directory_requests(mut self, requests: DirectoryRequests) -> Self {
+        self.directory_requests = requests;
+        self
     }
 
     fn import_directory_events(&mut self) {

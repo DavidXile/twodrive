@@ -3020,6 +3020,78 @@ impl CloudBackend for ShallowBackend {
         self.inner.delete(id)
     }
 }
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3; uses an isolated temporary mount"]
+fn sleep_preparation_releases_cold_directory_requests() {
+    let root = test_root("sleep-directory");
+    let mount = root.join("mount");
+    fs::create_dir_all(&mount).unwrap();
+    let db = Database::new(root.join("db.sqlite3"));
+    db.init().unwrap();
+    let inner = Arc::new(MockBackend::new());
+    for name in ["/slow-lookup", "/slow-open"] {
+        db.upsert_metadata(&inner.create_folder(name).unwrap())
+            .unwrap();
+    }
+    inner
+        .upload("/slow-lookup/file.txt", b"metadata only".to_vec())
+        .unwrap();
+    let (started, waiting) = mpsc::channel();
+    let backend = ShallowBackend {
+        inner,
+        listed: Arc::default(),
+        downloads: Arc::default(),
+        slow: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        started,
+    };
+    let requests = crate::DirectoryRequests::default();
+    let filesystem = TwoDriveFs::new(db, root.join("cache"), backend.clone())
+        .unwrap()
+        .with_directory_requests(requests.clone());
+    let session = fuser::spawn_mount2(filesystem, &mount, &[]).unwrap();
+
+    let (done, finished) = mpsc::channel();
+    let lookup = mount.join("slow-lookup/file.txt");
+    let opening = mount.join("slow-open");
+    let lookup_worker = {
+        let (done, path) = (done.clone(), lookup.clone());
+        thread::spawn(move || done.send(fs::metadata(path).map(|_| ())).unwrap())
+    };
+    let open_worker = {
+        let path = opening.clone();
+        thread::spawn(move || done.send(fs::read_dir(path).map(|_| ())).unwrap())
+    };
+    for _ in 0..2 {
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    assert!(requests.prepare_for_sleep() >= 2);
+    for _ in 0..2 {
+        let result = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+    }
+    lookup_worker.join().unwrap();
+    open_worker.join().unwrap();
+    assert_eq!(
+        fs::metadata(&lookup).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    assert_eq!(
+        fs::read_dir(&opening).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    assert_eq!(requests.prepare_for_sleep(), 0);
+
+    requests.resume();
+    let (allowed, wake) = &*backend.slow;
+    *allowed.lock().unwrap() = true;
+    wake.notify_all();
+    assert!(fs::metadata(lookup).unwrap().is_file());
+    assert_eq!(fs::read_dir(opening).unwrap().count(), 0);
+    session.join();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 #[ignore = "requires isolated /dev/fuse, fusermount3 and gio"]
 fn shallow_mount_is_lazy_cache_aware_and_reads_while_metadata_is_stalled() {

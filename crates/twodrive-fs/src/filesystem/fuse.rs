@@ -121,7 +121,7 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         }
     }
 
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         self.import_directory_events();
         let Some(parent_path) = self.inodes.path_for_ino(parent) else {
             reply.error(libc::ENOENT);
@@ -135,30 +135,44 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         let path = join_cloud_path(parent_path, name);
         if let Some(refresh) = self.directory_refresh.clone() {
             if self.db.get_by_path(&path).ok().flatten().is_none() {
+                let Some(pending) = self
+                    .directory_requests
+                    .register(req.unique(), DirectoryReply::Lookup(reply))
+                else {
+                    return;
+                };
                 let parent = parent_path.to_owned();
                 let db = self.db.clone();
                 let sender = self.directory_sender.clone();
                 let ino = self.inodes.next_ino;
                 self.inodes.next_ino += 1;
                 self.directory_pool.spawn(move || {
+                    if !pending.waiting() {
+                        return;
+                    }
                     let result = refresh
                         .refresh(&parent)
                         .and_then(|()| db.get_by_path(&path));
-                    match result {
-                        Ok(Some(record)) => {
-                            let attr = attr_for_record(ino, &record);
-                            if sender.send(DirectoryEvent::Lookup(ino, record)).is_ok() {
-                                reply.entry(&attribute_ttl(&attr), &attr, 0);
-                            } else {
+                    pending.complete(|reply| {
+                        let DirectoryReply::Lookup(reply) = reply else {
+                            unreachable!("lookup registered a lookup reply");
+                        };
+                        match result {
+                            Ok(Some(record)) => {
+                                let attr = attr_for_record(ino, &record);
+                                if sender.send(DirectoryEvent::Lookup(ino, record)).is_ok() {
+                                    reply.entry(&attribute_ttl(&attr), &attr, 0);
+                                } else {
+                                    reply.error(libc::EIO);
+                                }
+                            }
+                            Ok(None) => reply.error(libc::ENOENT),
+                            Err(err) => {
+                                eprintln!("twodrive directory lookup deferred: {err:#}");
                                 reply.error(libc::EIO);
                             }
                         }
-                        Ok(None) => reply.error(libc::ENOENT),
-                        Err(err) => {
-                            eprintln!("twodrive directory lookup deferred: {err:#}");
-                            reply.error(libc::EIO);
-                        }
-                    }
+                    });
                 });
                 return;
             }
@@ -277,7 +291,7 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         }
     }
 
-    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn opendir(&mut self, req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
         self.import_directory_events();
         let Some(path) = self.inodes.path_for_ino(ino).map(str::to_string) else {
             reply.error(libc::ENOENT);
@@ -296,11 +310,20 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
                 reply.opened(fh, 0);
                 return;
             }
+            let Some(pending) = self
+                .directory_requests
+                .register(req.unique(), DirectoryReply::Open(reply))
+            else {
+                return;
+            };
             let fh = self.next_fh;
             self.next_fh += 1;
             let db = self.db.clone();
             let sender = self.directory_sender.clone();
             self.directory_pool.spawn(move || {
+                if !pending.waiting() {
+                    return;
+                }
                 let result = refresh
                     .refresh(&path)
                     .or_else(|error| {
@@ -313,27 +336,32 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
                         }
                     })
                     .and_then(|()| db.list_children(&path));
-                match result {
-                    Ok(records) => {
-                        if sender
-                            .send(DirectoryEvent::Snapshot {
-                                ino,
-                                path,
-                                fh,
-                                records,
-                            })
-                            .is_ok()
-                        {
-                            reply.opened(fh, 0);
-                        } else {
+                pending.complete(|reply| {
+                    let DirectoryReply::Open(reply) = reply else {
+                        unreachable!("opendir registered an open reply");
+                    };
+                    match result {
+                        Ok(records) => {
+                            if sender
+                                .send(DirectoryEvent::Snapshot {
+                                    ino,
+                                    path,
+                                    fh,
+                                    records,
+                                })
+                                .is_ok()
+                            {
+                                reply.opened(fh, 0);
+                            } else {
+                                reply.error(libc::EIO);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("twodrive directory refresh deferred: {err:#}");
                             reply.error(libc::EIO);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("twodrive directory refresh deferred: {err:#}");
-                        reply.error(libc::EIO);
-                    }
-                }
+                });
             });
             return;
         }
