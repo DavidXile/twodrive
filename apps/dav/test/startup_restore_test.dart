@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twodrive_dav/app_theme.dart';
 import 'package:twodrive_dav/client.dart';
@@ -471,7 +472,13 @@ void main() {
       final account = find.byKey(const Key('profile-apple_id'));
       final password = find.byKey(const Key('profile-password'));
       final label = find.text('Apple 账号');
-      final help = find.text('使用原 Apple 账号登录，并按提示完成双重认证。');
+      final help = find.text('请使用原 Apple 账号');
+      final helpWidget = tester.widget<Text>(help);
+      expect(helpWidget.maxLines, 1);
+      expect(
+        tester.renderObject<RenderParagraph>(help).didExceedMaxLines,
+        isFalse,
+      );
       expect(tester.getRect(help).bottom, lessThan(tester.getRect(label).top));
       expect(
         tester.getRect(label).bottom,

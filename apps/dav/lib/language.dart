@@ -388,8 +388,7 @@ const _english = <String, String>{
   '{arg0} 连接失败': '{arg0} could not connect',
   'iCloud 授权已失效，请重新授权': 'iCloud authorization expired. Sign in again.',
   '请选择原 Apple 账号重新授权': 'Sign in with the original Apple Account.',
-  '使用原 Apple 账号登录，并按提示完成双重认证。':
-      'Sign in with the original Apple Account, then follow the two-factor authentication prompt.',
+  '请使用原 Apple 账号': 'Use your original account.',
   '正在验证 Apple 账号': 'Verifying Apple Account',
   'Apple 登录服务当前线路暂时不可用（HTTP 503）。请检查网络后重试。':
       'Apple sign-in is unavailable on the current network route (HTTP 503). Check the connection and try again.',

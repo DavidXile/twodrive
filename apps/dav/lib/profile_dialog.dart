@@ -419,8 +419,10 @@ class _ProfileDialogState extends State<ProfileDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                tr('使用原 Apple 账号登录，并按提示完成双重认证。'),
+                tr('请使用原 Apple 账号'),
                 style: theme.textTheme.bodyMedium,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
               for (final field in providerFields)
                 if (credentials.contains(field['key'])) ...[
