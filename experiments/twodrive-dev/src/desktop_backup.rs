@@ -328,16 +328,13 @@ fn snapshot(source: &Path, target: &Path, paused: &Path) -> anyhow::Result<Strin
 fn ensure_directory(
     backend: &Backend,
     path: &str,
-    mut checked: Option<&mut BTreeSet<String>>,
+    checked: &mut BTreeSet<String>,
 ) -> anyhow::Result<()> {
     let mut current = String::new();
     for part in path.trim_matches('/').split('/') {
         current.push('/');
         current.push_str(part);
-        if checked
-            .as_ref()
-            .is_some_and(|paths| paths.contains(&current))
-        {
+        if checked.contains(&current) {
             continue;
         }
         match backend.get_metadata_by_path(&current)? {
@@ -346,9 +343,7 @@ fn ensure_directory(
                 backend.create_folder(&current)?;
             }
         }
-        if let Some(paths) = &mut checked {
-            paths.insert(current.clone());
-        }
+        checked.insert(current.clone());
     }
     Ok(())
 }
@@ -561,7 +556,7 @@ pub fn run(
             validate(&selected, p, state, &protected)?;
             s.save("report.json", &status)?;
             let mut seen = 0;
-            let mut checked_version_directories = BTreeSet::new();
+            let mut checked_directories = BTreeSet::new();
             for folder in selected.iter().filter(|f| f.enabled) {
                 let root = folder.local.canonicalize()?;
                 if is_excluded(&root) {
@@ -571,7 +566,7 @@ pub fn run(
                 while let Some((local, remote)) = queue.pop() {
                     ensure!(!paused.exists(), "同步已暂停");
                     if !versioned {
-                        ensure_directory(&backend, &remote, None)?;
+                        ensure_directory(&backend, &remote, &mut checked_directories)?;
                     }
                     let mut has_content = false;
                     for item in fs::read_dir(&local)? {
@@ -618,11 +613,7 @@ pub fn run(
                             continue;
                         }
                         if versioned {
-                            ensure_directory(
-                                &backend,
-                                &remote,
-                                Some(&mut checked_version_directories),
-                            )?;
+                            ensure_directory(&backend, &remote, &mut checked_directories)?;
                         }
                         let spool = s.dir.join("snapshot");
                         let hash = snapshot(&source, &spool, &paused)?;
@@ -748,11 +739,7 @@ pub fn run(
                         fs::remove_file(spool)?;
                     }
                     if versioned && !has_content {
-                        ensure_directory(
-                            &backend,
-                            &remote,
-                            Some(&mut checked_version_directories),
-                        )?;
+                        ensure_directory(&backend, &remote, &mut checked_directories)?;
                     }
                 }
             }
@@ -1124,6 +1111,92 @@ mod tests {
         );
         assert!(!record.is_confirmed());
         assert_eq!(provider.download(&foreign.remote_id).unwrap(), b"new");
+    }
+
+    #[test]
+    fn original_path_scan_checks_each_remote_directory_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::new(temp.path().join("state")).unwrap();
+        let profile = Profile {
+            id: "directory-lookups".into(),
+            mount_path: temp.path().join("mount"),
+            ..Default::default()
+        };
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("shared/left/empty")).unwrap();
+        fs::create_dir_all(source.join("shared/right/empty")).unwrap();
+        save_folders(
+            &state,
+            &profile,
+            &[Folder {
+                local: source.clone(),
+                remote: "/backup".into(),
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let dir = directory(&state, &profile).unwrap();
+        let provider = OpaqueProvider::default();
+        provider.create_folder("/backup").unwrap();
+        provider.create_folder("/backup/shared").unwrap();
+        provider.create_folder("/backup/shared/left").unwrap();
+        let unchanged = source.join("shared/left/unchanged.txt");
+        fs::write(&unchanged, b"unchanged").unwrap();
+        let info = fs::metadata(&unchanged).unwrap();
+        let entry = provider
+            .upload("/backup/shared/left/unchanged.txt", b"unchanged".to_vec())
+            .unwrap();
+        let manifest = Manifest {
+            binding: "fixture".into(),
+            files: BTreeMap::from([(
+                entry.path,
+                Record {
+                    hash: format!("{:x}", Sha256::digest(b"unchanged")),
+                    etag: Some(entry.etag),
+                    fingerprint: format!("{}:{:?}", info.len(), info.modified().unwrap()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        dir.save("manifest.json", &manifest).unwrap();
+
+        let backend = Backend::new(provider.clone());
+        let worker =
+            thread::spawn(move || run(&state, &profile, backend, "fixture".into(), vec![]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = dir.read::<Value>("report.json").unwrap_or_default();
+            if matches!(report["state"].as_str(), Some("idle" | "error"))
+                || worker.is_finished()
+                || Instant::now() >= deadline
+            {
+                break report;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(report["state"], "idle", "{report}");
+        assert_eq!(report["confirmed_files"], 1);
+
+        let expected = [
+            "/backup",
+            "/backup/shared",
+            "/backup/shared/left",
+            "/backup/shared/left/empty",
+            "/backup/shared/right",
+            "/backup/shared/right/empty",
+        ];
+        let mut lookups = provider.metadata_lookups.lock().unwrap().clone();
+        lookups.sort();
+        assert_eq!(lookups, expected);
+        let remote = provider.list_all().unwrap();
+        assert!(expected.iter().all(|path| {
+            remote
+                .iter()
+                .any(|entry| entry.is_dir && entry.path.as_str() == *path)
+        }));
     }
 
     #[test]
