@@ -46,6 +46,13 @@ fn rpc_error(status: u16, body: &[u8]) -> String {
         .as_str()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if status != 401
+        && ["503 service unavailable", "http error 503", "status 503"]
+            .iter()
+            .any(|pattern| error.contains(pattern))
+    {
+        return "Apple 登录服务当前线路暂时不可用（HTTP 503）。请检查网络后重试。".to_owned();
+    }
     let (code, message) = if status == 401 {
         ("AUTH_LOCAL", "本机登录组件认证失败，请重启客户端后重试")
     } else if error.contains("base64")
@@ -87,6 +94,7 @@ fn rpc_error(status: u16, body: &[u8]) -> String {
         )
     } else if error.contains("invalid username/password")
         || error.contains("incorrect password")
+        || error.contains("incorrect username or password")
         || error.contains("invalid credentials")
     {
         (
@@ -690,6 +698,16 @@ mod tests {
         }
         assert!(rpc_error(401, b"not-json").contains("AUTH_LOCAL"));
         assert!(rpc_error(500, b"not-json").contains("AUTH_REMOTE"));
+        let body = json!({
+            "error": "authSRPInit: HTTP error 503 (503 Service Unavailable): private-body",
+            "input": {"password": "private-credential"}
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert_eq!(
+            rpc_error(500, &bytes),
+            "Apple 登录服务当前线路暂时不可用（HTTP 503）。请检查网络后重试。"
+        );
+        assert!(rpc_error(401, &bytes).contains("AUTH_LOCAL"));
     }
     #[test]
     fn public_challenge_never_exposes_raw_state_or_password_defaults() {

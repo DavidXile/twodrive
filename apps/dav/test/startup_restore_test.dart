@@ -2,8 +2,41 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:twodrive_dav/app_theme.dart';
 import 'package:twodrive_dav/client.dart';
 import 'package:twodrive_dav/main.dart';
+import 'package:twodrive_dav/profile_dialog.dart';
+
+const icloudProvider = <String, dynamic>{
+  'id': 'icloud',
+  'label': 'iCloud Drive',
+  'login_action': 'configure',
+  'fields': [
+    {
+      'key': 'apple_id',
+      'label': 'Apple 账号',
+      'transient': true,
+      'omit_from_profile': true,
+    },
+    {
+      'key': 'password',
+      'label': '密码',
+      'transient': true,
+      'omit_from_profile': true,
+      'secret': true,
+    },
+    {'key': 'icloud_state', 'label': '登录目录', 'advanced': true},
+  ],
+  'actions': [
+    {
+      'id': 'configure',
+      'credential_fields': ['apple_id', 'password'],
+      'input_fields': ['icloud_state'],
+    },
+  ],
+};
+
+const appleServiceUnavailable = 'Apple 登录服务当前线路暂时不可用（HTTP 503）。请检查网络后重试。';
 
 class StartupClient extends StorageClient {
   StartupClient() {
@@ -31,6 +64,8 @@ class StartupClient extends StorageClient {
   final calls = <Json>[];
   String? failResume;
   bool authorizationExpired = false;
+  bool failAppleOnce = false;
+  Completer<void>? appleResponse;
   String? failMount;
   Completer<void>? gate;
   @override
@@ -113,12 +148,33 @@ class StartupClient extends StorageClient {
       return {};
     }
     if (op == 'provider_action') {
+      if (args['action'] == 'auth_reply') {
+        expect(args['attempt'], 'icloud-2fa-attempt');
+        expect(args['answer'], '123456');
+        failResume = null;
+        return {'authenticated': true};
+      }
       expect(args, containsPair('reauthorize', true));
       expect(args, containsPair('icloud_state', '/private/test-icloud'));
       expect(args, containsPair('apple_id', 'synthetic@example.invalid'));
       expect(args, containsPair('password', 'synthetic'));
-      failResume = null;
-      return {'authenticated': true};
+      if (appleResponse != null) await appleResponse!.future;
+      if (failAppleOnce) {
+        failAppleOnce = false;
+        throw StateError(appleServiceUnavailable);
+      }
+      return {
+        'auth': {
+          'title': '登录 iCloud Drive',
+          'label': '双重认证验证码',
+          'secret': true,
+          'required': true,
+          'attempt': 'icloud-2fa-attempt',
+          'reply_action': 'auth_reply',
+          'cancel_action': 'auth_cancel',
+          'context': {'icloud_state': '/private/test-icloud'},
+        },
+      };
     }
     if (op == 'quit') return {};
     throw StateError('Unexpected startup request: $op');
@@ -333,31 +389,7 @@ void main() {
       final c = StartupClient()
         ..failResume = 'a'
         ..authorizationExpired = true
-        ..providers = [
-          {
-            'id': 'icloud',
-            'label': 'iCloud Drive',
-            'login_action': 'configure',
-            'fields': [
-              for (final field in ['apple_id', 'password'])
-                {
-                  'key': field,
-                  'label': field == 'apple_id' ? 'Apple 账号' : '密码',
-                  'transient': true,
-                  'omit_from_profile': true,
-                  'secret': field == 'password',
-                },
-              {'key': 'icloud_state', 'label': '登录目录', 'advanced': true},
-            ],
-            'actions': [
-              {
-                'id': 'configure',
-                'credential_fields': ['apple_id', 'password'],
-                'input_fields': ['icloud_state'],
-              },
-            ],
-          },
-        ];
+        ..providers = [icloudProvider];
       c.profiles.first.addAll({
         'kind': 'icloud',
         'name': 'iCloud Drive',
@@ -390,6 +422,12 @@ void main() {
       await tester.enterText(fields.at(0), 'synthetic@example.invalid');
       await tester.enterText(fields.at(1), 'synthetic');
       await tester.tap(find.text('登录 iCloud Drive'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      final answer = find.byKey(const Key('provider-auth-answer'));
+      expect(answer, findsOneWidget);
+      await tester.enterText(answer, '123456');
+      await tester.tap(find.text('下一步'));
       await tester.pumpAndSettle();
       expect(find.text('重新授权 iCloud Drive'), findsNothing);
       expect(c.isProfileMounted('a'), isTrue);
@@ -399,6 +437,63 @@ void main() {
       expect(c.calls.where((v) => v['op'] == 'save_profile'), isEmpty);
     },
   );
+  for (final scale in [1.0, 1.5, 2.0]) {
+    testWidgets('iCloud reauthorization fields and error layout at ${scale}x', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final client = StartupClient()
+        ..failAppleOnce = true
+        ..appleResponse = Completer<void>();
+      addTearDown(client.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(),
+          home: ProfileDialog(
+            client: client,
+            providers: const [icloudProvider],
+            reauthorize: true,
+            original: const {
+              'id': 'a',
+              'kind': 'icloud',
+              'name': 'iCloud Drive',
+              'network_route': 'system',
+              'icloud_state': '/private/test-icloud',
+            },
+          ),
+        ),
+      );
+      final account = find.byKey(const Key('profile-apple_id'));
+      final password = find.byKey(const Key('profile-password'));
+      final label = find.text('Apple 账号');
+      final help = find.text('使用原 Apple 账号登录，并按提示完成双重认证。');
+      expect(tester.getRect(help).bottom, lessThan(tester.getRect(label).top));
+      expect(
+        tester.getRect(label).bottom,
+        lessThan(tester.getRect(account).top),
+      );
+      await tester.enterText(account, 'synthetic@example.invalid');
+      await tester.enterText(password, 'synthetic');
+      await tester.tap(find.text('登录 iCloud Drive'));
+      await tester.pump();
+      expect(tester.widget<TextField>(account).enabled, isFalse);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      client.appleResponse!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text(appleServiceUnavailable), findsOneWidget);
+      expect(tester.widget<TextField>(password).controller!.text, isEmpty);
+      expect(
+        tester.widget<TextField>(account).controller!.text,
+        'synthetic@example.invalid',
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
   test('failed mount retains both connections and reports its owner', () async {
     final c = StartupClient()..failMount = 'a';
     await c.restoreOnStartup();

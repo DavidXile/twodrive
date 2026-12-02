@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -117,6 +118,13 @@ fn password(state: &State) -> anyhow::Result<String> {
     .context("无法读取本机加密密钥，请重新登录")
 }
 
+fn https_proxy_for_icloud(route: &str) -> Option<OsString> {
+    (route == "system")
+        .then(|| std::env::var_os("TWODRIVE_ICLOUD_HTTPS_PROXY"))
+        .flatten()
+        .filter(|value| !value.is_empty())
+}
+
 fn command(exe: &Path, state: &State, pass: &str, route: &str) -> Command {
     let mut command = Command::new(exe);
     // Prevent ambient remotes/endpoint overrides from replacing this account.
@@ -140,6 +148,10 @@ fn command(exe: &Path, state: &State, pass: &str, route: &str) -> Command {
         ] {
             command.env_remove(key);
         }
+    } else if let Some(proxy) = https_proxy_for_icloud(route) {
+        // The component and its workers share the override. Other providers
+        // and the desktop process keep their existing network configuration.
+        command.env("HTTPS_PROXY", proxy).env_remove("https_proxy");
     }
     command
         .env("RCLONE_CONFIG_PASS", pass)

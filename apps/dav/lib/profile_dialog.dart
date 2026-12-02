@@ -407,8 +407,10 @@ class _ProfileDialogState extends State<ProfileDialog> {
     final credentials = action == null
         ? const <String>[]
         : credentialFields(action);
+    final theme = Theme.of(context);
     return AlertDialog(
       title: Text(tr('重新授权 {arg0}', [widget.original?['name']])),
+      contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 12),
       content: SizedBox(
         width: 440,
         child: SingleChildScrollView(
@@ -416,11 +418,39 @@ class _ProfileDialogState extends State<ProfileDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(tr('请选择原 Apple 账号重新授权')),
+              Text(
+                tr('使用原 Apple 账号登录，并按提示完成双重认证。'),
+                style: theme.textTheme.bodyMedium,
+              ),
               for (final field in providerFields)
-                if (credentials.contains(field['key'])) providerField(field),
-              if (actionMessage != null) Text(tr(actionMessage!)),
-              if (runningAction) const LinearProgressIndicator(),
+                if (credentials.contains(field['key'])) ...[
+                  const SizedBox(height: 16),
+                  _reauthorizationField(field, action!),
+                ],
+              if (actionMessage != null) ...[
+                const SizedBox(height: 16),
+                Semantics(
+                  liveRegion: true,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.errorContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      tr(actionMessage!),
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (runningAction) ...[
+                const SizedBox(height: 16),
+                LinearProgressIndicator(semanticsLabel: tr('正在验证 Apple 账号')),
+              ],
             ],
           ),
         ),
@@ -437,6 +467,39 @@ class _ProfileDialogState extends State<ProfileDialog> {
               ? null
               : () => providerAction(action),
           child: Text(tr('登录 iCloud Drive')),
+        ),
+      ],
+    );
+  }
+
+  Widget _reauthorizationField(Json field, Json action) {
+    final key = field['key'] as String;
+    final label = tr(field['label'] as String);
+    final secret = field['secret'] == true;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ExcludeSemantics(
+          child: Text(label, style: Theme.of(context).textTheme.labelLarge),
+        ),
+        const SizedBox(height: 6),
+        Semantics(
+          label: label,
+          child: TextField(
+            key: ValueKey('profile-$key'),
+            controller: fields[key],
+            enabled: !runningAction,
+            obscureText: secret,
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType: secret
+                ? TextInputType.text
+                : TextInputType.emailAddress,
+            textInputAction: secret
+                ? TextInputAction.done
+                : TextInputAction.next,
+            onSubmitted: secret ? (_) => providerAction(action) : null,
+          ),
         ),
       ],
     );
