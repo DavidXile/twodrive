@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twodrive_dav/client.dart';
+import 'package:twodrive_dav/main.dart';
 
 class StartupClient extends StorageClient {
   StartupClient() {
@@ -11,6 +13,7 @@ class StartupClient extends StorageClient {
       for (final id in ['a', 'b', 'new'])
         {
           'id': id,
+          'kind': 'google',
           'name': 'Drive $id',
           'revision': 'rev-$id',
           'startup_ready': id != 'new',
@@ -27,6 +30,7 @@ class StartupClient extends StorageClient {
   }
   final calls = <Json>[];
   String? failResume;
+  bool authorizationExpired = false;
   String? failMount;
   Completer<void>? gate;
   @override
@@ -39,7 +43,11 @@ class StartupClient extends StorageClient {
       calls.add({'op': op, ...args});
     }
     if (op == 'profiles') {
-      return {'profiles': profiles, 'selected': status['profile'] ?? 'b'};
+      return {
+        'profiles': profiles,
+        'providers': providers,
+        'selected': status['profile'] ?? 'b',
+      };
     }
     if (op == 'status') return status;
     if (op == 'list') return {'entries': <Json>[]};
@@ -47,7 +55,12 @@ class StartupClient extends StorageClient {
       final id = args['id'];
       if (op == 'resume') expect(args['revision'], 'rev-$id');
       if (gate != null) await gate!.future;
-      if (failResume == id) throw StateError('授权需要处理');
+      if (failResume == id) {
+        if (authorizationExpired) {
+          throw AuthorizationExpired('iCloud 授权已失效，请重新授权');
+        }
+        throw StateError('授权需要处理');
+      }
       status = {
         ...status,
         'connected': true,
@@ -62,7 +75,12 @@ class StartupClient extends StorageClient {
     if (op == 'mount') {
       final id = args['profile'];
       expect(args['revision'], 'rev-$id');
-      final starting = calls.any((v) => v['op'] == 'resume' && v['id'] == id);
+      final starting =
+          calls.lastWhere(
+            (v) =>
+                (v['op'] == 'resume' || v['op'] == 'connect') && v['id'] == id,
+          )['op'] ==
+          'resume';
       expect(args['startup'], starting ? true : isNull);
       if (failMount == id) throw StateError('目录已被占用');
       status = {
@@ -93,6 +111,14 @@ class StartupClient extends StorageClient {
     if (op == 'cancel') {
       gate!.completeError(StateError('恢复已取消'));
       return {};
+    }
+    if (op == 'provider_action') {
+      expect(args, containsPair('reauthorize', true));
+      expect(args, containsPair('icloud_state', '/private/test-icloud'));
+      expect(args, containsPair('apple_id', 'synthetic@example.invalid'));
+      expect(args, containsPair('password', 'synthetic'));
+      failResume = null;
+      return {'authenticated': true};
     }
     if (op == 'quit') return {};
     throw StateError('Unexpected startup request: $op');
@@ -292,7 +318,85 @@ void main() {
       expect(c.connectionErrors, {'a': '授权需要处理'});
       expect(c.error, isNull);
       expect(c.selected, 'b');
+      expect(c.trayState, 'error');
+      expect(c.trayTitle, contains('Drive a 连接失败'));
       c.dispose();
+    },
+  );
+  testWidgets(
+    'iCloud renewal opens once, can be reopened, and restores its mount',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = StartupClient()
+        ..failResume = 'a'
+        ..authorizationExpired = true
+        ..providers = [
+          {
+            'id': 'icloud',
+            'label': 'iCloud Drive',
+            'login_action': 'configure',
+            'fields': [
+              for (final field in ['apple_id', 'password'])
+                {
+                  'key': field,
+                  'label': field == 'apple_id' ? 'Apple 账号' : '密码',
+                  'transient': true,
+                  'omit_from_profile': true,
+                  'secret': field == 'password',
+                },
+              {'key': 'icloud_state', 'label': '登录目录', 'advanced': true},
+            ],
+            'actions': [
+              {
+                'id': 'configure',
+                'credential_fields': ['apple_id', 'password'],
+                'input_fields': ['icloud_state'],
+              },
+            ],
+          },
+        ];
+      c.profiles.first.addAll({
+        'kind': 'icloud',
+        'name': 'iCloud Drive',
+        'icloud_state': '/private/test-icloud',
+      });
+      addTearDown(c.dispose);
+      await tester.pumpWidget(DavApp(client: c));
+      await c.restoreOnStartup();
+      await tester.pumpAndSettle();
+      expect(find.text('重新授权 iCloud Drive'), findsOneWidget);
+      expect(c.trayState, 'error');
+      expect(c.trayTitle, contains('iCloud Drive 需要重新授权'));
+      expect(c.isProfileMounted('b'), isTrue);
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('重新授权 iCloud Drive'), findsNothing);
+      expect(c.trayState, 'error');
+      await tester.tap(find.text('连接').first);
+      await tester.pumpAndSettle();
+      final card = find.byKey(const ValueKey('connection-a'));
+      await tester.tap(
+        find.descendant(of: card, matching: find.byTooltip('更多操作')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新授权').last);
+      await tester.pumpAndSettle();
+      expect(find.text('重新授权 iCloud Drive'), findsOneWidget);
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), 'synthetic@example.invalid');
+      await tester.enterText(fields.at(1), 'synthetic');
+      await tester.tap(find.text('登录 iCloud Drive'));
+      await tester.pumpAndSettle();
+      expect(find.text('重新授权 iCloud Drive'), findsNothing);
+      expect(c.isProfileMounted('a'), isTrue);
+      expect(c.isProfileMounted('b'), isTrue);
+      expect(c.trayState, 'connected');
+      expect(c.trayTitle, isNot(contains('需要重新授权')));
+      expect(c.calls.where((v) => v['op'] == 'save_profile'), isEmpty);
     },
   );
   test('failed mount retains both connections and reports its owner', () async {

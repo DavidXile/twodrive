@@ -383,6 +383,13 @@ const _english = <String, String>{
   '已连接 {arg0} 个网盘 · 点击卡片切换浏览': 'Connected drives: {arg0}',
   'Google 授权已失效': 'Google authorization expired',
   '重新授权': 'Authorize again',
+  '重新授权 {arg0}': 'Authorize {arg0} again',
+  '{arg0} 需要重新授权': '{arg0} requires authorization',
+  '{arg0} 连接失败': '{arg0} could not connect',
+  'iCloud 授权已失效，请重新授权': 'iCloud authorization expired. Sign in again.',
+  '请选择原 Apple 账号重新授权': 'Sign in with the original Apple Account.',
+  '找不到原 iCloud 授权，请从连接编辑界面登录':
+      'Prior iCloud authorization is unavailable. Sign in from the connection editor.',
   '切换使用': 'Switch',
   '登录并使用': 'Sign in and connect',
   '删除连接配置？': 'Remove connection?',

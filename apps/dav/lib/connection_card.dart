@@ -18,6 +18,7 @@ class ConnectionCard extends StatelessWidget {
     this.onDisconnect,
     this.onSignOut,
     this.onEdit,
+    this.onReauthorize,
     this.onDelete,
     this.onRefresh,
     this.mountSupported = false,
@@ -42,6 +43,7 @@ class ConnectionCard extends StatelessWidget {
       onDelete,
       onRefresh;
   final VoidCallback? onReauthenticate;
+  final VoidCallback? onReauthorize;
   final VoidCallback? onMount, onOpenMount;
   @override
   Widget build(BuildContext context) {
@@ -119,6 +121,7 @@ class ConnectionCard extends StatelessWidget {
     );
     final managementActions = {
       '断开此连接': (Icons.link_off, online ? onDisconnect : null),
+      if (onReauthorize != null) '重新授权': (Icons.login, onReauthorize),
       '编辑': (Icons.edit_outlined, onEdit),
       '删除配置': (Icons.delete_outline, onDelete),
       if (online) '退出登录…': (Icons.logout, onSignOut),

@@ -172,6 +172,10 @@ struct RemoteError {
     code: i32,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("iCloud 授权已失效，请重新授权")]
+pub struct ReauthorizationRequired;
+
 /// Bound output/latency, stream at most 64 KiB per chunk, and reap on cancellation.
 fn stream(
     mut cmd: Command,
@@ -188,10 +192,26 @@ fn stream(
     let mut child = OwnedChild(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("无法启动网盘访问组件")?,
     );
+    let mut stderr = child
+        .0
+        .stderr
+        .take()
+        .context("missing component diagnostics pipe")?;
+    let diagnostics = thread::spawn(move || {
+        // Read a bounded prefix for classification, then drain the pipe. No
+        // component diagnostic text goes to logs or IPC.
+        let mut prefix = Vec::new();
+        let _ = (&mut stderr).take(8192).read_to_end(&mut prefix);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        prefix.split(|&byte| byte == b'\n').any(|line| {
+            line.trim_ascii_end()
+                .ends_with(b": trust token expired, please reauth")
+        })
+    });
     let mut stdout = child.0.stdout.take().context("missing component pipe")?;
     let (send, receive) = mpsc::sync_channel(2);
     let reader = thread::spawn(move || {
@@ -211,7 +231,7 @@ fn stream(
             }
         }
     });
-    let result = (|| -> anyhow::Result<u64> {
+    let result = (|| {
         let start = Instant::now();
         let budget = Duration::from_secs(if limit == u64::MAX {
             7200
@@ -247,14 +267,7 @@ fn stream(
             progress(done)?;
             thread::sleep(Duration::from_millis(25));
         };
-        ensure!(
-            status.success(),
-            RemoteError {
-                code: status.code().unwrap_or(-1)
-            }
-        );
-        progress(done)?;
-        Ok(done)
+        Ok((done, status))
     })();
     if result.is_err() {
         let _ = child.0.kill();
@@ -262,7 +275,15 @@ fn stream(
     drop(receive);
     let _ = child.0.wait();
     let _ = reader.join();
-    result
+    let reauthorize = diagnostics.join().unwrap_or(false);
+    let (done, status) = result?;
+    let code = status.code().unwrap_or(-1);
+    if code == 1 && reauthorize {
+        return Err(ReauthorizationRequired.into());
+    }
+    ensure!(status.success(), RemoteError { code });
+    progress(done)?;
+    Ok(done)
 }
 
 fn json_command(
@@ -353,10 +374,11 @@ fn check_config(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .context("缺少 Apple 账号，请完成登录")?;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(account.trim().to_lowercase().as_bytes())
-    ))
+    Ok(icloud_identity(account))
+}
+
+fn icloud_identity(account: &str) -> String {
+    format!("{:x}", Sha256::digest(account.trim().to_lowercase()))
 }
 
 pub struct RcloneDrive {
@@ -1088,6 +1110,35 @@ mod tests {
         assert_eq!(error.to_string(), "连接已取消");
         assert_eq!(attempts, 1);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn component_exit_one_only_requests_authorization_for_the_known_diagnostic() {
+        for (diagnostic, code, expected) in [
+            (": trust token expired, please reauth", "1", true),
+            (": trust token expired, please reauth", "5", false),
+            (": connection timed out", "1", false),
+        ] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"printf '%s\n' "CRITICAL: synthetic-private-value$1" >&2; exit "$2""#,
+                "fixture",
+                diagnostic,
+                code,
+            ]);
+            let error = stream(
+                cmd,
+                &mut std::io::sink(),
+                |_| Ok(()),
+                JSON_LIMIT as u64,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert_eq!(error.is::<ReauthorizationRequired>(), expected);
+            assert!(!error.to_string().contains("synthetic-private-value"));
+        }
     }
 
     #[cfg(target_os = "linux")]

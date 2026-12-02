@@ -44,6 +44,7 @@ class TrayPanel extends StatelessWidget {
     final backup = snapshot?['backup'] as Map? ?? {};
     final cache = snapshot?['cache'] as Map? ?? {};
     final issues = (overall?['issues'] as List?)?.whereType<Map>() ?? [];
+    final connectionIssues = c.connectionIssueNotices.toList();
     final fallback = c.proxyFallback;
     final otherFallbacks = ((c.status['accounts'] as List?) ?? [])
         .whereType<Map>()
@@ -100,12 +101,12 @@ class TrayPanel extends StatelessWidget {
     final (status, statusIcon, color) = switch ((
       c.connected,
       c.paused,
-      issue != null,
+      issue != null || connectionIssues.isNotEmpty,
       fallback,
     )) {
+      (_, _, true, _) => ('需要处理', Icons.error, Colors.deepOrange),
       (false, _, _, _) => ('未连接', Icons.cloud_off, Colors.blueGrey),
       (_, true, _, _) => ('同步已暂停', Icons.pause_circle_filled, Colors.orange),
-      (_, _, true, _) => ('需要处理', Icons.error, Colors.deepOrange),
       (_, _, _, true) => (
         '已连接 · 使用系统／代理兜底',
         Icons.warning_amber_rounded,
@@ -137,6 +138,7 @@ class TrayPanel extends StatelessWidget {
       if (otherFallbacks.isNotEmpty)
         tr('以下设备正在使用系统网络：{arg0}', [otherFallbacks]),
       if (issue != null) tr(issue),
+      ...connectionIssues,
       if (c.paused) tr('新同步请求已暂停；正在执行的请求可能完成。'),
     ].join('\n');
     final compact = MediaQuery.sizeOf(context).height <= 360;
@@ -184,8 +186,10 @@ class TrayPanel extends StatelessWidget {
                               final profile = c.profiles
                                   .where((p) => p['id'] == id)
                                   .firstOrNull;
-                              if (profile?['login_required'] == true) {
-                                await onManage(2);
+                              if (profile?['login_required'] == true ||
+                                  (profile?['kind'] == 'icloud' &&
+                                      c.needsAuthorization.contains(id))) {
+                                await onManage(WorkspacePage.connections.index);
                               } else {
                                 await c.connect(id);
                               }

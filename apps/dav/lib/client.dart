@@ -116,16 +116,35 @@ class StorageClient extends ChangeNotifier {
   Json status = {};
   String? selected;
   String path = '/';
-  final Map<String, String> connectionErrors = {};
-  final Set<String> needsAuthorization = {};
+  final _connectionFailures =
+      <String, ({Object? revision, String message, bool needsAuthorization})>{};
 
-  void _recordConnectionError(String id, Object error) {
-    connectionErrors[id] = error.toString().replaceFirst('Bad state: ', '');
-    if (error is AuthorizationExpired) {
-      needsAuthorization.add(id);
-    } else {
-      needsAuthorization.remove(id);
+  Map<String, String> get connectionErrors => {
+    for (final failure in _connectionFailures.entries)
+      failure.key: failure.value.message,
+  };
+  Set<String> get needsAuthorization => {
+    for (final failure in _connectionFailures.entries)
+      if (failure.value.needsAuthorization) failure.key,
+  };
+  Iterable<String> get connectionIssueNotices sync* {
+    for (final profile in profiles) {
+      final failure = _connectionFailures[profile['id']];
+      if (failure != null) {
+        yield '${profile['name']} · ${tr(failure.message)}';
+      }
     }
+  }
+
+  void _recordConnectionError(String id, Object? revision, Object error) {
+    if (!profiles.any((p) => p['id'] == id && p['revision'] == revision)) {
+      return;
+    }
+    _connectionFailures[id] = (
+      revision: revision,
+      message: error.toString().replaceFirst('Bad state: ', ''),
+      needsAuthorization: error is AuthorizationExpired,
+    );
   }
 
   String? _error;
@@ -476,10 +495,18 @@ class StorageClient extends ChangeNotifier {
     final host = hosting
         ? tr(' · 正在共享 {arg0}', [sharing['settings']?['name'] ?? ''])
         : '';
-    return 'TwoDrive$connection$host${!connected && !hosting ? tr(' · 未连接') : ''}';
+    final failures = [
+      for (final p in profiles)
+        if (_connectionFailures[p['id']] case final failure?)
+          tr(failure.needsAuthorization ? '{arg0} 需要重新授权' : '{arg0} 连接失败', [
+            p['name'],
+          ]),
+    ].map((message) => ' · $message').join();
+    return 'TwoDrive$connection$host${!connected && !hosting ? tr(' · 未连接') : ''}$failures';
   }
 
-  String get trayState => error != null || syncError
+  String get trayState =>
+      error != null || syncError || _connectionFailures.isNotEmpty
       ? 'error'
       : proxyFallback || status['overall']?['route_fallback'] == true
       ? 'warning'
@@ -759,8 +786,10 @@ class StorageClient extends ChangeNotifier {
         _quotaVersions.remove(id);
       }
     }
-    connectionErrors.removeWhere(
-      (id, _) => !profiles.any((p) => p['id'] == id),
+    _connectionFailures.removeWhere(
+      (id, failure) => !profiles.any(
+        (p) => p['id'] == id && p['revision'] == failure.revision,
+      ),
     );
     selected = connected
         ? status['profile'] as String?
@@ -978,14 +1007,16 @@ class StorageClient extends ChangeNotifier {
       _selectingProfile = null;
       _browseGeneration++;
       activeId = ++_id;
+      final revision = profiles
+          .where((p) => p['id'] == id)
+          .firstOrNull?['revision'];
       try {
         late final Json result;
         try {
           result = await request('connect', {'id': id}, activeId);
-          connectionErrors.remove(id);
-          needsAuthorization.remove(id);
+          _connectionFailures.remove(id);
         } catch (e) {
-          _recordConnectionError(id, e);
+          _recordConnectionError(id, revision, e);
           return;
         }
         await refreshStatus();
@@ -1082,13 +1113,12 @@ class StorageClient extends ChangeNotifier {
                 'id': id,
                 'revision': p['revision'],
               }, activeId);
-              connectionErrors.remove(id);
-              needsAuthorization.remove(id);
+              _connectionFailures.remove(id);
               if (quitting || _disposed) break;
               await refreshStatus();
             } catch (e) {
               if (!quitting) {
-                _recordConnectionError(id, e);
+                _recordConnectionError(id, p['revision'], e);
               }
               continue;
             }

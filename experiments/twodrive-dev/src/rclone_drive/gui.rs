@@ -14,6 +14,8 @@ struct Attempt {
     steps: u32,
     #[serde(default = "system_route")]
     route: String,
+    #[serde(default)]
+    renew_binding: Option<String>,
 }
 
 fn system_route() -> String {
@@ -403,10 +405,29 @@ fn run_action(
             account.len() <= 320 && secret.len() <= 4096 && account.is_empty() == secret.is_empty(),
             "请填写 Apple 账号和密码后再登录"
         );
-        if state.dir.join(MANIFEST).exists() {
-            let auth: Auth = state.read(MANIFEST)?;
+        let previous: Option<Auth> = if state.dir.join(MANIFEST).exists() {
+            Some(state.read(MANIFEST)?)
+        } else {
+            None
+        };
+        if let Some(auth) = &previous {
             ensure!(auth.kind == "icloud", "拒绝修改其他提供者的状态");
         }
+        let renew_binding = if args["reauthorize"] == true {
+            let auth = previous
+                .filter(|auth| auth.ready)
+                .context("找不到原 iCloud 授权，请从连接编辑界面登录")?;
+            if !account.is_empty() {
+                let identity = icloud_identity(account);
+                ensure!(
+                    auth.binding.starts_with(&format!("icloud:{identity}:")),
+                    "请选择原 Apple 账号重新授权"
+                );
+            }
+            Some(auth.binding)
+        } else {
+            None
+        };
         clear(&state)?;
         if !state.dir.join(KEY).exists() {
             ensure!(
@@ -438,6 +459,7 @@ fn run_action(
             created: crate::state::now(),
             steps: 0,
             route: route.into(),
+            renew_binding,
         };
         twodrive_core::private_file::write_secret(
             &state.dir.join(ATTEMPT),
@@ -499,6 +521,16 @@ fn run_action(
                 "认证未完成，请重新登录"
             );
             let identity = check_config(&exe, &work, &pass, &attempt.route, cancel)?;
+            if let Some(binding) = &attempt.renew_binding {
+                let current: Auth = state.read(MANIFEST)?;
+                ensure!(
+                    current.ready
+                        && current.kind == "icloud"
+                        && current.binding == *binding
+                        && binding.starts_with(&format!("icloud:{identity}:")),
+                    "请选择原 Apple 账号重新授权"
+                );
+            }
             json_command(
                 &exe,
                 &work,
@@ -508,19 +540,24 @@ fn run_action(
                 cancel,
             )?;
             state.write_bytes(CONFIG, &fs::read(work.dir.join(CONFIG))?)?;
-            state.save(
-                MANIFEST,
-                &Auth {
-                    kind: "icloud".into(),
-                    binding: format!("icloud:{identity}:{}", random_secret()),
-                    ready: true,
-                },
-            )?;
+            if attempt.renew_binding.is_none() {
+                state.save(
+                    MANIFEST,
+                    &Auth {
+                        kind: "icloud".into(),
+                        binding: format!("icloud:{identity}:{}", random_secret()),
+                        ready: true,
+                    },
+                )?;
+            }
             clear(&state)?;
-            return Ok(
-                json!({"authenticated":true,"message":"iCloud 登录成功。保存连接后即可浏览文件。",
-                "options":{"icloud_state":state.dir,"writable":false}}),
-            );
+            let message = if attempt.renew_binding.is_some() {
+                "iCloud 已重新授权"
+            } else {
+                "iCloud 登录成功。保存连接后即可浏览文件。"
+            };
+            return Ok(json!({"authenticated":true,"message":message,
+                "options":{"icloud_state":state.dir,"writable":false}}));
         }
         let field = response["Option"]["Name"]
             .as_str()
@@ -677,6 +714,40 @@ mod tests {
         );
         assert_eq!(inline_answer("password", "auth_reply", &args), None);
         assert_eq!(inline_answer("unknown", "configure", &args), None);
+    }
+
+    #[test]
+    fn renewal_rejects_another_apple_account_before_overwriting_saved_authorization() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State::new(root.path().join("account")).unwrap();
+        let binding = format!(
+            "icloud:{}:original-epoch",
+            icloud_identity("original@example.invalid")
+        );
+        state
+            .save(
+                MANIFEST,
+                &Auth {
+                    kind: "icloud".into(),
+                    binding,
+                    ready: true,
+                },
+            )
+            .unwrap();
+        state.write_bytes(CONFIG, HEADER).unwrap();
+        let original = fs::read(state.dir.join(MANIFEST)).unwrap();
+        let error = action_with_binary(
+            state.clone(),
+            "configure",
+            &json!({"reauthorize":true,"apple_id":"different@example.invalid","password":"fixture"}),
+            &AtomicBool::new(false),
+            PathBuf::from("component-should-not-start"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "请选择原 Apple 账号重新授权");
+        assert_eq!(fs::read(state.dir.join(MANIFEST)).unwrap(), original);
+        assert_eq!(fs::read(state.dir.join(CONFIG)).unwrap(), HEADER);
+        assert!(!pending(&state));
     }
 
     #[test]

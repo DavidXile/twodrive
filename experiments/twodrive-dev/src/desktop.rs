@@ -1296,7 +1296,9 @@ pub fn run() -> anyhow::Result<()> {
                 Ok(value) => json!({"id":req.id,"ok":true,"result":value}),
                 Err(error) => {
                     let mut reply = json!({"id":req.id,"ok":false,"error":error.to_string()});
-                    if error.is::<twodrive_dev::google::auth::ReauthorizationRequired>() {
+                    if error.is::<twodrive_dev::google::auth::ReauthorizationRequired>()
+                        || error.is::<twodrive_dev::rclone_drive::ReauthorizationRequired>()
+                    {
                         reply["code"] = json!("reauthorize");
                     }
                     reply

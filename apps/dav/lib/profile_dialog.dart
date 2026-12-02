@@ -13,12 +13,14 @@ class ProfileDialog extends StatefulWidget {
     this.client,
     this.initialAction,
     this.connectOnLogin = false,
+    this.reauthorize = false,
   });
   final Json? original;
   final List<Json> providers;
   final StorageClient? client;
   final String? initialAction;
   final bool connectOnLogin;
+  final bool reauthorize;
   @override
   State<ProfileDialog> createState() => _ProfileDialogState();
 }
@@ -296,6 +298,7 @@ class _ProfileDialogState extends State<ProfileDialog> {
           'kind': targetKind,
           'action': action['id'],
           'network_route': route,
+          if (widget.reauthorize) 'reauthorize': true,
           'file': ?file,
           for (final key in credentials) key: fields[key]!.text,
           for (final key
@@ -382,7 +385,9 @@ class _ProfileDialogState extends State<ProfileDialog> {
           }
         }
       });
-      if (authenticated && (widget.connectOnLogin || saveOnSuccess)) {
+      if (authenticated && widget.reauthorize) {
+        Navigator.pop(context, <String, dynamic>{'authenticated': true});
+      } else if (authenticated && (widget.connectOnLogin || saveOnSuccess)) {
         saveProfile(true);
       }
     } catch (e) {
@@ -394,8 +399,54 @@ class _ProfileDialogState extends State<ProfileDialog> {
     }
   }
 
+  Widget _buildReauthorization() {
+    final action = ((provider?['actions'] as List?) ?? [])
+        .cast<Json>()
+        .where((a) => a['id'] == provider?['login_action'])
+        .firstOrNull;
+    final credentials = action == null
+        ? const <String>[]
+        : credentialFields(action);
+    return AlertDialog(
+      title: Text(tr('重新授权 {arg0}', [widget.original?['name']])),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(tr('请选择原 Apple 账号重新授权')),
+              for (final field in providerFields)
+                if (credentials.contains(field['key'])) providerField(field),
+              if (actionMessage != null) Text(tr(actionMessage!)),
+              if (runningAction) const LinearProgressIndicator(),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: runningAction
+              ? (activeActionRequest == null ? null : cancelProviderAction)
+              : () => Navigator.pop(context),
+          child: Text(tr(runningAction ? '取消当前操作' : '取消')),
+        ),
+        FilledButton(
+          onPressed: runningAction || action == null || widget.client == null
+              ? null
+              : () => providerAction(action),
+          child: Text(tr('登录 iCloud Drive')),
+        ),
+      ],
+    );
+  }
+
   @override
-  Widget build(BuildContext context) => AlertDialog(
+  Widget build(BuildContext context) =>
+      widget.reauthorize ? _buildReauthorization() : _buildProfile();
+
+  Widget _buildProfile() => AlertDialog(
     title: Text(widget.original == null ? tr('添加连接') : tr('编辑连接')),
     content: SizedBox(
       width: 540,
