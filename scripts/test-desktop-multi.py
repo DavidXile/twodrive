@@ -4,11 +4,13 @@
 No cloud account, GUI input, installed service or user state is accessed.
 """
 import argparse
+from contextlib import closing
 import importlib.util
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import queue
+import sqlite3
 import tempfile
 import threading
 import time
@@ -108,8 +110,8 @@ def run(args):
                     engine.process.stdin.write(json.dumps({'id': identifier, 'op': op, 'args': values or {}}) + '\n')
                     engine.process.stdin.flush()
 
-                def receive(ids):
-                    deadline = time.monotonic() + 12
+                def receive(ids, timeout=12):
+                    deadline = time.monotonic() + timeout
                     while not ids.issubset(replies):
                         try:
                             value = engine.events.get(timeout=max(.01, deadline-time.monotonic()))
@@ -167,11 +169,27 @@ def run(args):
                 receive({520})
                 assert not replies[520]['ok'], 'cancelled display result must not publish'
                 list_hold.clear(); list_started.clear(); list_release.clear()
-                send(524, 'select', {'id': 'b', 'revision': revisions['b']})
-                receive({524})
-                assert replies[524]['ok']
                 report['checks']['selection_and_status_do_not_wait_for_gated_directory'] = True
                 report['checks']['cancelled_directory_cannot_publish_late_result'] = True
+                database = root / 'client' / 'mount-b' / 'mount.sqlite3'
+                database.parent.mkdir(mode=0o700, exist_ok=True)
+                database.touch()
+                engine.call('cache_info', {'id': 'b'})
+                with closing(sqlite3.connect(database)) as writer:
+                    writer.execute('BEGIN IMMEDIATE')
+                    began = time.monotonic()
+                    send(525, 'status')
+                    send(526, 'select', {'id': 'b', 'revision': revisions['b']})
+                    try:
+                        receive({525, 526}, timeout=2)
+                    except AssertionError as error:
+                        engine.process.terminate()
+                        engine.process.wait(timeout=5)
+                        raise AssertionError('status or selection waited for the cache writer') from error
+                    assert replies[525]['ok'] and replies[525]['result']['profile'] == 'a'
+                    assert replies[526]['ok'] and replies[526]['result']['status']['profile'] == 'b'
+                    report['locked_cache_selection_ms'] = round((time.monotonic() - began) * 1000)
+                report['checks']['selection_and_status_read_cache_while_another_account_is_writing'] = True
                 send(509, 'disconnect', {'id': 'a'})
                 send(510, 'status')
                 receive({509, 510})

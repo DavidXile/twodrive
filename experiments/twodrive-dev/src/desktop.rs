@@ -223,9 +223,16 @@ fn drain_errors(process: &mut Process, network: Arc<Diagnostics>) {
     }
 }
 
+enum CacheRequest {
+    Status,
+    Inspect,
+    Clear,
+}
+
 struct App {
     inactive: HashMap<String, connections::Parked>,
     jobs: connections::Jobs,
+    displayed_caches: HashMap<String, (String, Value)>,
     native_fixture: local_files::NativeFixture,
     native_runtime: cfapi_runtime::Runtime,
     args: Args,
@@ -288,7 +295,7 @@ impl App {
     fn mount_state(&self, p: &Profile) -> PathBuf {
         self.state.dir.join(format!("mount-{}", p.id))
     }
-    fn cache(&self, p: &Profile, clear: bool) -> anyhow::Result<Value> {
+    fn cache(&self, p: &Profile, request: CacheRequest) -> anyhow::Result<Value> {
         let path = self.mount_state(p).join("mount.sqlite3");
         if !path.exists() {
             #[cfg(windows)]
@@ -300,8 +307,13 @@ impl App {
             #[cfg(not(windows))]
             return Ok(json!({"bytes":0,"pending":0,"released":0}));
         }
-        let db = Database::new(path);
-        db.init()?;
+        let db = if matches!(request, CacheRequest::Status) {
+            Database::for_cache_status(path)
+        } else {
+            let db = Database::new(path);
+            db.init()?;
+            db
+        };
         let deletes = db.pending_deletes()?;
         let deferred = deletes
             .iter()
@@ -325,7 +337,11 @@ impl App {
             .filter(|d| !d.retry_due(twodrive_core::now_unix()))
             .map(|d| d.next_retry_unix)
             .min();
-        let released = if clear { db.prune_cache(0)? } else { 0 };
+        let released = if matches!(request, CacheRequest::Clear) {
+            db.prune_cache(0)?
+        } else {
+            0
+        };
         let records = db.cache_status_records()?;
         let pending = records
             .iter()
@@ -418,7 +434,7 @@ impl App {
             }
             if check_pending && providers::editable(p) {
                 ensure!(
-                    self.cache(p, false)?["pending"] == 0,
+                    self.cache(p, CacheRequest::Inspect)?["pending"] == 0,
                     "挂载仍有未上传或冲突的数据，请先完成同步；缓存已保留"
                 );
             }
@@ -918,7 +934,7 @@ impl App {
                 ensure!(!self.online(id), "请先断开连接");
                 let p = self.profile(id)?;
                 ensure!(
-                    self.cache(&p, false)?["pending"] == 0,
+                    self.cache(&p, CacheRequest::Inspect)?["pending"] == 0,
                     "此连接有待恢复的缓存，不能删除配置"
                 );
                 let mut next = self.config.clone();
@@ -1053,7 +1069,10 @@ impl App {
             "sign_out" => {
                 let id = string(a, "id")?.to_owned();
                 let p = self.profile(&id)?;
-                ensure!(self.cache(&p, false)?["pending"] == 0, "请先处理待上传缓存");
+                ensure!(
+                    self.cache(&p, CacheRequest::Inspect)?["pending"] == 0,
+                    "请先处理待上传缓存"
+                );
                 self.disconnect_profile(&id)?;
                 providers::sign_out(&p)?;
                 self.config.profiles.retain(|p| p.id != id);
@@ -1117,7 +1136,14 @@ impl App {
             }
             "cache_info" | "clear_cache" => {
                 let p = self.profile(string(a, "id")?)?;
-                self.cache(&p, req.op == "clear_cache")
+                self.cache(
+                    &p,
+                    if req.op == "clear_cache" {
+                        CacheRequest::Clear
+                    } else {
+                        CacheRequest::Inspect
+                    },
+                )
             }
             "mount" | "unmount" => self.mount_profile(a, req.op == "mount", &cancel),
             "list" | "mkdir" | "rename" | "delete" | "upload" | "download" | "mounted_file"
@@ -1161,6 +1187,7 @@ pub fn run() -> anyhow::Result<()> {
         network: Arc::default(),
         inactive: HashMap::new(),
         jobs: HashMap::new(),
+        displayed_caches: HashMap::new(),
         native_fixture: local_files::NativeFixture::default(),
         native_runtime: cfapi_runtime::Runtime::default(),
     };
@@ -1424,6 +1451,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1516,6 +1544,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1561,6 +1590,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1577,7 +1607,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let report = app.cache(&active, false).unwrap();
+        let report = app.cache(&active, CacheRequest::Inspect).unwrap();
         assert_eq!(report["pending"], 1);
         assert_eq!(report["deletes_rejected"], 1);
         assert_eq!(report["deletes_deferred"], 1);
@@ -1602,7 +1632,10 @@ mod tests {
             "private-cloud-id"
         );
         assert_eq!(db.pending_deletes().unwrap()[0].next_retry_unix, 0);
-        assert_eq!(app.cache(&active, true).unwrap()["deletes_pending"], 1);
+        assert_eq!(
+            app.cache(&active, CacheRequest::Clear).unwrap()["deletes_pending"],
+            1
+        );
     }
     #[test]
     fn connected_account_can_manage_other_profiles_without_changing_active_revision() {
@@ -1637,6 +1670,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1753,6 +1787,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
