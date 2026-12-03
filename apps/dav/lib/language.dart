@@ -16,6 +16,10 @@ String tr(String key, [List<Object?> values = const []]) {
 }
 
 const _english = <String, String>{
+  '正在扫描备份': 'Scanning backup folders',
+  '已扫描 {arg0} 个目录 · 已检查 {arg1} 项':
+      'Scanned {arg0} folders · Checked {arg1} items',
+  '上次备份失败 · {arg0}': 'Last backup failure · {arg0}',
   '选择上方的网盘，或前往连接页添加新账号。':
       'Choose a drive above, or add an account in Connections.',
   '前往连接页选择存储提供者，再添加账号或设备。': 'Add an account or device in Connections.',
