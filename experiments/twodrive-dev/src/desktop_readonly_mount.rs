@@ -118,7 +118,10 @@ pub(super) fn start(app: &App, p: &Profile, cancel: &AtomicBool) -> anyhow::Resu
         &providers::protected_paths(p)?,
     )?;
     ensure!(
-        app.cache(p, false)?["legacy_pending"].as_u64().unwrap_or(0) == 0,
+        app.cache(p, CacheRequest::Inspect)?["legacy_pending"]
+            .as_u64()
+            .unwrap_or(0)
+            == 0,
         "旧挂载缓存仍有待处理数据，请先恢复原挂载"
     );
     let mut command = Command::new(std::env::current_exe()?);

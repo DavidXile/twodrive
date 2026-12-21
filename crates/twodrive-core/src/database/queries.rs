@@ -158,6 +158,27 @@ mod cache_status_tests {
     use super::*;
 
     #[test]
+    fn cache_status_reads_committed_data_while_a_writer_holds_the_database() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Database::new(temp.path().join("mount.sqlite3"));
+        db.init()?;
+        db.queue_remote_delete("retained", "/committed")?;
+        let mut writer = db.connect()?;
+        let transaction =
+            writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute("UPDATE pending_deletes SET path = '/uncommitted'", [])?;
+
+        let status = Database::for_cache_status(db.path());
+        assert_eq!(status.pending_deletes()?[0].path, "/committed");
+        assert!(status.pending_metadata_operations()?.is_empty());
+        assert!(status.cache_status_records()?.is_empty());
+        transaction.rollback()?;
+        assert!(status.queue_remote_delete("display", "/display").is_err());
+        assert_eq!(db.pending_deletes()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn cache_status_retains_cached_content_and_every_pending_state() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let db = Database::new(temp.path().join("mount.sqlite3"));

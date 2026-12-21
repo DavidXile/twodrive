@@ -148,6 +148,12 @@ impl App {
     }
 
     pub(super) fn account_states(&mut self) -> anyhow::Result<Vec<Value>> {
+        self.displayed_caches.retain(|id, (revision, _)| {
+            self.config
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && p.revision == *revision)
+        });
         let mut states = Vec::new();
         for p in self.config.profiles.clone() {
             let (connected, mounted, mount_failed, backup_failed, gateway_failed, fallback) =
@@ -216,11 +222,27 @@ impl App {
                     .and_then(|saved| saved.backend.as_ref())
             }
             .is_some_and(|backend| backend.manual_upload_supported());
+            let cache = match self.cache(&p, CacheRequest::Status) {
+                Ok(cache) => {
+                    self.displayed_caches
+                        .insert(p.id.clone(), (p.revision.clone(), cache.clone()));
+                    cache
+                }
+                Err(_) => {
+                    let mut cache = self
+                        .displayed_caches
+                        .get(&p.id)
+                        .map(|(_, cache)| cache.clone())
+                        .unwrap_or_else(|| json!({}));
+                    cache["status_error"] = json!(true);
+                    cache
+                }
+            };
             states.push(json!({"profile":p.id,"revision":p.revision,"name":p.name,
                 "account_name":self.account_name(&p),"connected":connected,"mounted":mounted,
                 "mount_path":p.mount_path,"mount_readonly":!writable,"writable":writable,"mount_failed":mount_failed,"backup_failed":backup_failed,
                 "gateway_failed":gateway_failed,"route_fallback":fallback,
-                "cache":self.cache(&p,false)?,"backup":backup::report(&self.state,&p)?,"mount_activity":activity}));
+                "cache":cache,"backup":backup::report(&self.state,&p)?,"mount_activity":activity}));
         }
         Ok(states)
     }
@@ -397,7 +419,7 @@ impl App {
             };
             if mounted && providers::editable(&self.profile(id)?) {
                 ensure!(
-                    self.cache(&self.profile(id)?, false)?["pending"] == 0,
+                    self.cache(&self.profile(id)?, CacheRequest::Inspect)?["pending"] == 0,
                     "挂载仍有未上传或冲突的数据，请先完成同步；缓存已保留"
                 );
             }
@@ -726,6 +748,7 @@ mod tests {
             native_runtime: cfapi_runtime::Runtime::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
         };
         app.park_active();
         app.connected = Some(b);
@@ -813,6 +836,34 @@ mod tests {
                 .contains("写入恢复")
         );
     }
+    #[test]
+    fn selecting_retained_account_keeps_last_cache_when_another_database_is_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = fixture(root.path());
+        let profile = app.profile("b").unwrap();
+        let db = Database::new(app.mount_state(&profile).join("mount.sqlite3"));
+        db.init().unwrap();
+        db.queue_remote_delete("pending", "/pending").unwrap();
+        assert_eq!(app.status().unwrap()["overall"]["pending"], 1);
+
+        fs::write(db.path(), b"unreadable cache").unwrap();
+        let selected = app
+            .select_profile(&json!({"id":"a","revision":"rev-a"}))
+            .unwrap();
+        let status = &selected["status"];
+        assert_eq!(status["profile"], "a");
+        assert_eq!(status["overall"]["pending"], 1);
+        let other = status["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["profile"] == "b")
+            .unwrap();
+        assert_eq!(other["cache"]["status_error"], true);
+        assert_eq!(other["cache"]["pending"], 1);
+        assert!(app.cache(&profile, CacheRequest::Inspect).is_err());
+    }
+
     #[test]
     fn selecting_retained_connections_keeps_identity_data_and_other_connection_online() {
         let root = tempfile::tempdir().unwrap();
