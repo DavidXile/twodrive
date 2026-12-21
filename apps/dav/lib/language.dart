@@ -16,6 +16,9 @@ String tr(String key, [List<Object?> values = const []]) {
 }
 
 const _english = <String, String>{
+  '已扫描 {arg0} 个目录 · 已检查 {arg1} 项':
+      'Scanned {arg0} folders · Checked {arg1} items',
+  '上次备份失败 · {arg0}': 'Last backup failure · {arg0}',
   '最小化': 'Minimize',
   '最大化': 'Maximize',
   '还原窗口': 'Restore window',

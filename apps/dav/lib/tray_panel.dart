@@ -42,6 +42,20 @@ class TrayPanel extends StatelessWidget {
         account ??
         (selected != null && c.status['profile'] == selected ? c.status : null);
     final backup = snapshot?['backup'] as Map? ?? {};
+    final backupError =
+        backup['last_error'] as String? ??
+        (backup['state'] == 'error' ? backup['error'] as String? : null);
+    final scannedDirectories = backup['scanned_directories'];
+    final scannedEntries = backup['scanned_entries'];
+    final scanProgress =
+        backup['state'] == 'scanning' &&
+            scannedDirectories is int &&
+            scannedEntries is int
+        ? tr('已扫描 {arg0} 个目录 · 已检查 {arg1} 项', [
+            scannedDirectories,
+            scannedEntries,
+          ])
+        : null;
     final cache = snapshot?['cache'] as Map? ?? {};
     final issues = (overall?['issues'] as List?)?.whereType<Map>() ?? [];
     final connectionIssues = c.connectionIssueNotices.toList();
@@ -133,15 +147,18 @@ class TrayPanel extends StatelessWidget {
       _ => ('文件已就绪', Icons.check_circle, Colors.green.shade700),
     };
 
+    final compact = MediaQuery.sizeOf(context).height <= 360;
     final notices = [
       if (fallback) tr('此设备连接已切换到系统网络。'),
       if (otherFallbacks.isNotEmpty)
         tr('以下设备正在使用系统网络：{arg0}', [otherFallbacks]),
       if (issue != null) tr(issue),
       ...connectionIssues,
+      if (backupError != null && backupError != issue)
+        tr('上次备份失败 · {arg0}', [tr(backupError)]),
+      if (compact && scanProgress != null) scanProgress,
       if (c.paused) tr('新同步请求已暂停；正在执行的请求可能完成。'),
     ].join('\n');
-    final compact = MediaQuery.sizeOf(context).height <= 360;
     return Scaffold(
       backgroundColor: const Color(0xfffafbfe),
       body: Column(
@@ -351,6 +368,13 @@ class TrayPanel extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 8),
+                if (!compact && scanProgress != null)
+                  Text(
+                    scanProgress,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.blueGrey, fontSize: 12),
+                  ),
                 StorageUsageView(
                   ring: true,
                   compact: compact,
