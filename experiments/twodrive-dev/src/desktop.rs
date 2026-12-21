@@ -51,6 +51,9 @@ mod sharing;
 #[cfg(all(target_os = "linux", feature = "mount"))]
 #[path = "desktop_stale_mount.rs"]
 mod stale_mount;
+#[cfg(windows)]
+#[path = "desktop_windows_startup.rs"]
+mod windows_startup;
 
 #[derive(Parser)]
 struct Args {
@@ -679,7 +682,7 @@ impl App {
         #[cfg(windows)]
         return Ok(
             PathBuf::from(std::env::var_os("APPDATA").context("APPDATA missing")?)
-                .join("Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.vbs"),
+                .join("Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.lnk"),
         );
         #[cfg(not(windows))]
         {
@@ -691,6 +694,14 @@ impl App {
                 );
             Ok(config.join("autostart/twodrive-dav.desktop"))
         }
+    }
+    fn autostart_enabled(&self) -> anyhow::Result<bool> {
+        let path = self.autostart_path()?;
+        #[cfg(windows)]
+        if path.with_extension("vbs").is_file() {
+            return Ok(true);
+        }
+        Ok(path.is_file())
     }
     fn capabilities(&self) -> Value {
         let c = self
@@ -810,7 +821,7 @@ impl App {
             "accounts":accounts,"overall":overall,"mounts":mounts,
             "cache":cache,"network":network,
             "account_name": self.connected.as_ref().and_then(|p| self.account_name(p)),
-            "autostart":self.autostart_path()?.exists()}),
+            "autostart":self.autostart_enabled()?}),
         )
     }
     fn handle(
@@ -1092,48 +1103,34 @@ impl App {
                 if a["enabled"] == true {
                     ensure!(self.args.launcher.is_file(), "installed launcher not found");
                     fs::create_dir_all(path.parent().unwrap())?;
-                    let launcher = self.args.launcher.to_string_lossy();
-                    ensure!(
-                        !launcher.contains(['\n', '\r', '%']),
-                        "unsupported launcher path"
-                    );
                     #[cfg(not(windows))]
-                    let escaped = launcher
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                        .replace('`', "\\`")
-                        .replace('$', "\\$");
-                    #[cfg(not(windows))]
-                    fs::write(
-                        &path,
-                        format!(
-                            "[Desktop Entry]\nType=Application\nName=TwoDrive\nExec=\"{escaped}\" --background\nIcon=twodrive-dav-minimal\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-                        ),
-                    )?;
-                    #[cfg(windows)]
                     {
-                        let escaped = launcher.replace('"', "\"\"");
-                        // The desktop shortcut can select a non-default account directory.
-                        // WScript expands %variables% and Windows treats a trailing
-                        // backslash before a quote as an escape.
-                        let state = std::path::absolute(&self.args.state)?;
-                        let state = state.to_str().context("invalid state path")?;
+                        let launcher = self.args.launcher.to_string_lossy();
                         ensure!(
-                            !state.contains(['\n', '\r', '%', '"']),
-                            "unsupported state path"
+                            !launcher.contains(['\n', '\r', '%']),
+                            "unsupported launcher path"
                         );
-                        let suffix = if state.ends_with('\\') { "." } else { "" };
-                        let script = format!(
-                            "CreateObject(\"WScript.Shell\").Run \"\"\"{escaped}\"\" --background --state \"\"{state}{suffix}\"\"\", 0, False\r\n"
-                        );
-                        let bytes: Vec<u8> = std::iter::once(0xfeffu16)
-                            .chain(script.encode_utf16())
-                            .flat_map(u16::to_le_bytes)
-                            .collect();
-                        fs::write(&path, bytes)?;
+                        let escaped = launcher
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('`', "\\`")
+                            .replace('$', "\\$");
+                        fs::write(
+                            &path,
+                            format!(
+                                "[Desktop Entry]\nType=Application\nName=TwoDrive\nExec=\"{escaped}\" --background\nIcon=twodrive-dav-minimal\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+                            ),
+                        )?;
                     }
-                } else if path.exists() {
-                    fs::remove_file(path)?;
+                    #[cfg(windows)]
+                    windows_startup::save(&path, &self.args.launcher, &self.args.state)?;
+                } else if path.is_file() {
+                    fs::remove_file(&path)?;
+                }
+                // A pre-shortcut installation may still have the legacy launcher.
+                #[cfg(windows)]
+                if path.with_extension("vbs").is_file() {
+                    fs::remove_file(path.with_extension("vbs"))?;
                 }
                 self.status()
             }

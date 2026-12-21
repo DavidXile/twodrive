@@ -339,7 +339,7 @@ def run(args):
                 report['checks']['legacy_readonly_preference_normalized_to_default_editing'] = True
                 engine.call('disconnect')
             engine.call('autostart', {'enabled':True})
-            autostart = root/('config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.vbs' if os.name == 'nt' else 'config/autostart/twodrive-dav.desktop')
+            autostart = root/('config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.lnk' if os.name == 'nt' else 'config/autostart/twodrive-dav.desktop')
             assert autostart.exists()
             engine.call('autostart', {'enabled':False})
             assert not autostart.exists()

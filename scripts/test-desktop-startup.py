@@ -32,13 +32,28 @@ def run(args):
                 # Both APPDATA and the custom state are inside the fixture.
                 state = root / 'custom state 账号'
                 engine = desktop.Engine(args.engine, args.peer, root, state_path=state)
-                entry = root / 'config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.vbs'
+                entry = root / 'config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.lnk'
                 assert not engine.call('status')['autostart']
-                engine.call('autostart', {'enabled': True})
-                command = entry.read_text(encoding='utf-16').replace('""', '"')
-                assert f'--background --state "{state}"' in command, 'login must reopen the custom state'
-                engine.call('autostart', {'enabled': False})
-                assert not entry.exists()
+                legacy = entry.with_suffix('.vbs')
+                legacy.parent.mkdir(parents=True)
+                legacy.touch()
+                assert engine.call('status')['autostart'], 'legacy entry was not recognized'
+                assert engine.call('autostart', {'enabled': True})['autostart']
+                assert entry.is_file() and not legacy.exists()
+                # Ask the Windows shell to read the actual shortcut without executing it.
+                inspect = """
+                    $ErrorActionPreference = 'Stop'
+                    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK)
+                    if ($link.TargetPath -ne $env:TEST_EXE -or
+                        $link.WorkingDirectory -ne (Split-Path $env:TEST_EXE) -or
+                        $link.Arguments -cne $env:TEST_ARGS) { throw 'Unexpected login command' }
+                """
+                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', inspect],
+                               check=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+                               env={**os.environ, 'TEST_LINK': str(entry), 'TEST_EXE': str(Path(args.peer).resolve()),
+                                    'TEST_ARGS': f'--background --state "{state}"'})
+                assert not engine.call('autostart', {'enabled': False})['autostart']
+                assert not entry.exists() and not legacy.exists()
                 engine.close()
                 engine = None
                 report['checks']['login_launcher_preserves_custom_state'] = True
