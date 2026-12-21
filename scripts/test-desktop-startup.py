@@ -41,17 +41,28 @@ def run(args):
                 assert engine.call('autostart', {'enabled': True})['autostart']
                 assert entry.is_file() and not legacy.exists()
                 # Ask the Windows shell to read the actual shortcut without executing it.
+                # A pwsh runner can pass incompatible module paths through Python
+                # to Windows PowerShell. Use only the framework and COM here.
+                environment = {k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'}
+                environment['TEST_LINK'] = str(entry)
                 inspect = """
                     $ErrorActionPreference = 'Stop'
-                    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK)
-                    if ($link.TargetPath -ne $env:TEST_EXE -or
-                        $link.WorkingDirectory -ne (Split-Path $env:TEST_EXE) -or
-                        $link.Arguments -cne $env:TEST_ARGS) { throw 'Unexpected login command' }
+                    $shell = [Activator]::CreateInstance([type]::GetTypeFromProgID('WScript.Shell'))
+                    $link = $shell.CreateShortcut($env:TEST_LINK)
+                    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                    [Console]::WriteLine($link.TargetPath)
+                    [Console]::WriteLine($link.WorkingDirectory)
+                    [Console]::WriteLine($link.Arguments)
                 """
-                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', inspect],
-                               check=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
-                               env={**os.environ, 'TEST_LINK': str(entry), 'TEST_EXE': str(Path(args.peer).resolve()),
-                                    'TEST_ARGS': f'--background --state "{state}"'})
+                result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', inspect],
+                                        capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+                                        env=environment)
+                if result.returncode:
+                    raise AssertionError(f'Cannot inspect login shortcut: {result.stderr.decode(errors="replace")[:500]}')
+                target, directory, arguments = result.stdout.decode('utf-8-sig').splitlines()
+                assert Path(target).samefile(args.peer), 'login target is not the configured launcher'
+                assert Path(directory).samefile(Path(args.peer).resolve().parent), 'incorrect working directory'
+                assert arguments == f'--background --state "{state}"', 'incorrect background or state arguments'
                 assert not engine.call('autostart', {'enabled': False})['autostart']
                 assert not entry.exists() and not legacy.exists()
                 engine.close()
