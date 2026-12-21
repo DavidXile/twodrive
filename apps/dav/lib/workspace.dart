@@ -89,6 +89,7 @@ class _WorkspaceState extends State<Workspace>
   DialogRoute<void>? foregroundPanel;
   bool presenting = false;
   bool _windowHidden = false;
+  bool _windowMaximized = false;
   bool _directoryReadQueued = false;
   int page = WorkspacePage.overview.index;
   _TransferSection? transferSection;
@@ -99,6 +100,9 @@ class _WorkspaceState extends State<Workspace>
   String _traySignature = '';
   Future<void> _trayWork = Future.value();
   Future<void>? _quitWork;
+  final _promptedAuthorizations = <(String, Object?)>{};
+  bool _authorizationPromptQueued = false;
+  bool _reauthorizing = false;
   @override
   void initState() {
     super.initState();
@@ -117,6 +121,7 @@ class _WorkspaceState extends State<Workspace>
       tray.onActivate = (position) => unawaited(showPanel(position));
       unawaited(initTray());
     }
+    _queueAuthorizationPrompt();
   }
 
   @override
@@ -147,6 +152,47 @@ class _WorkspaceState extends State<Workspace>
     if (widget.desktop && trayReady) {
       _trayWork = _trayWork.then((_) => updateTray()).catchError((Object _) {});
     }
+    _queueAuthorizationPrompt();
+  }
+
+  void _queueAuthorizationPrompt() {
+    final pending = c.needsAuthorization;
+    _promptedAuthorizations.removeWhere(
+      (owner) =>
+          !pending.contains(owner.$1) ||
+          !c.profiles.any(
+            (p) => p['id'] == owner.$1 && p['revision'] == owner.$2,
+          ),
+    );
+    if (_authorizationPromptQueued ||
+        _reauthorizing ||
+        c.busy ||
+        c.quitting ||
+        !c.available ||
+        (widget.desktop &&
+            (!dashboardFocused || panel || presenting || _windowHidden))) {
+      return;
+    }
+    final profile = c.profiles.where((p) {
+      final id = p['id'] as String;
+      return pending.contains(id) &&
+          _supportsIcloudRenewal(p) &&
+          !_promptedAuthorizations.contains((id, p['revision']));
+    }).firstOrNull;
+    if (profile == null) return;
+    _authorizationPromptQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _authorizationPromptQueued = false;
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !c.needsAuthorization.contains(profile['id']) ||
+          (widget.desktop &&
+              (!dashboardFocused || panel || presenting || _windowHidden))) {
+        return;
+      }
+      unawaited(_reauthorizeIcloud(profile));
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> updateTray() async {
@@ -195,6 +241,7 @@ class _WorkspaceState extends State<Workspace>
     dashboardFocused = true;
     _windowHidden = false;
     if (!presenting) refreshWorkspace(forceDirectory: true);
+    _queueAuthorizationPrompt();
   }
 
   void hideWorkspace() {
@@ -205,6 +252,12 @@ class _WorkspaceState extends State<Workspace>
 
   @override
   void onWindowMinimize() => hideWorkspace();
+
+  @override
+  void onWindowMaximize() => setState(() => _windowMaximized = true);
+
+  @override
+  void onWindowUnmaximize() => setState(() => _windowMaximized = false);
 
   @override
   void onWindowClose() {
@@ -669,6 +722,11 @@ class _WorkspaceState extends State<Workspace>
 
   Widget buildWorkspace() {
     final theme = Theme.of(context);
+    final linuxWindow = widget.desktop && Platform.isLinux;
+    final pageTitle = Text(
+      WorkspacePage.values[page].label,
+      style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w700),
+    );
     final versionLabel = c.status['version'] is String
         ? 'Development · ${c.status['version']}'
         : tr('文件与同步');
@@ -847,13 +905,9 @@ class _WorkspaceState extends State<Workspace>
                   Row(
                     children: [
                       Expanded(
-                        child: Text(
-                          WorkspacePage.values[page].label,
-                          style: const TextStyle(
-                            fontSize: 28,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
+                        child: linuxWindow
+                            ? DragToMoveArea(child: pageTitle)
+                            : pageTitle,
                       ),
                       if (page != WorkspacePage.files.index)
                         IconButton(
@@ -875,6 +929,30 @@ class _WorkspaceState extends State<Workspace>
                           icon: Icon(c.connected ? Icons.link_off : Icons.link),
                           label: Text(c.connected ? tr('断开') : tr('连接')),
                         ),
+                      if (linuxWindow) ...[
+                        IconButton(
+                          tooltip: tr('最小化'),
+                          onPressed: windowManager.minimize,
+                          icon: const Icon(Icons.remove, size: 18),
+                        ),
+                        IconButton(
+                          tooltip: tr(_windowMaximized ? '还原窗口' : '最大化'),
+                          onPressed: _windowMaximized
+                              ? windowManager.unmaximize
+                              : windowManager.maximize,
+                          icon: Icon(
+                            _windowMaximized
+                                ? Icons.filter_none
+                                : Icons.crop_square,
+                            size: 18,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: tr('关闭窗口'),
+                          onPressed: windowManager.close,
+                          icon: const Icon(Icons.close, size: 18),
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(height: 12),
@@ -1710,6 +1788,13 @@ class _WorkspaceState extends State<Workspace>
                             c.isProfileConnected(p['id'] as String)
                         ? null
                         : () => editProfile(p),
+                    onReauthorize:
+                        c.busy ||
+                            !c.available ||
+                            c.isProfileConnected(p['id'] as String) ||
+                            !_supportsIcloudRenewal(p)
+                        ? null
+                        : () => unawaited(_reauthorizeIcloud(p)),
                     onDelete:
                         c.busy ||
                             !c.available ||
@@ -1922,19 +2007,66 @@ class _WorkspaceState extends State<Workspace>
   }
 
   Future<void> connectProfile(Json profile) async {
-    final provider = c.providers
-        .where((p) => p['id'] == profile['kind'])
-        .firstOrNull;
-    final action = provider?['login_action'];
-    if (!c.isProfileConnected(profile['id'] as String) &&
+    final id = profile['id'] as String;
+    final action = _loginAction(profile);
+    if (c.needsAuthorization.contains(id) && _supportsIcloudRenewal(profile)) {
+      await _reauthorizeIcloud(profile);
+    } else if (!c.isProfileConnected(id) &&
         profile['login_required'] == true &&
-        action is String) {
+        action != null) {
       await editProfile(profile, action, true);
     } else {
-      await c.connect(profile['id'] as String);
+      await c.connect(id);
     }
-    if (mounted && c.connected && c.status['profile'] == profile['id']) {
+    if (mounted && c.connected && c.status['profile'] == id) {
       navigateTo(WorkspacePage.files.index);
+    }
+  }
+
+  String? _loginAction(Json profile) =>
+      c.providers
+              .where((p) => p['id'] == profile['kind'])
+              .firstOrNull?['login_action']
+          as String?;
+
+  bool _supportsIcloudRenewal(Json profile) =>
+      profile['kind'] == 'icloud' &&
+      (profile['startup_ready'] == true ||
+          c.needsAuthorization.contains(profile['id'])) &&
+      _loginAction(profile) != null;
+
+  Future<void> _reauthorizeIcloud(Json profile) async {
+    final id = profile['id'] as String;
+    final revision = profile['revision'];
+    bool isCurrent() =>
+        c.profiles.any((p) => p['id'] == id && p['revision'] == revision);
+    if (_reauthorizing ||
+        c.busy ||
+        c.quitting ||
+        !c.available ||
+        !isCurrent() ||
+        c.isProfileConnected(id)) {
+      return;
+    }
+    _reauthorizing = true;
+    _promptedAuthorizations.add((id, revision));
+    try {
+      final result = await showDialog<Json>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => ProfileDialog(
+          original: profile,
+          providers: c.providers,
+          client: c,
+          reauthorize: true,
+        ),
+      );
+      if (mounted && result?['authenticated'] == true && isCurrent()) {
+        await c.connect(id);
+      }
+    } finally {
+      _reauthorizing = false;
+      if (mounted) _queueAuthorizationPrompt();
     }
   }
 

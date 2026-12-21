@@ -16,6 +16,10 @@ String tr(String key, [List<Object?> values = const []]) {
 }
 
 const _english = <String, String>{
+  '最小化': 'Minimize',
+  '最大化': 'Maximize',
+  '还原窗口': 'Restore window',
+  '关闭窗口': 'Close window',
   '选择上方的网盘，或前往连接页添加新账号。':
       'Choose a drive above, or add an account in Connections.',
   '前往连接页选择存储提供者，再添加账号或设备。': 'Add an account or device in Connections.',
@@ -180,6 +184,8 @@ const _english = <String, String>{
   '有状态需要处理': 'Needs attention',
   '同步已暂停': 'Sync paused',
   '正在同步': 'Syncing',
+  '等待同步': 'Waiting to sync',
+  '正在扫描备份': 'Scanning backup folders',
   '当前无传输活动': 'No active transfers',
   '同步状态': 'Sync status',
   '未连接': 'Disconnected',
@@ -377,6 +383,17 @@ const _english = <String, String>{
   '已连接 {arg0} 个网盘 · 点击卡片切换浏览': 'Connected drives: {arg0}',
   'Google 授权已失效': 'Google authorization expired',
   '重新授权': 'Authorize again',
+  '重新授权 {arg0}': 'Authorize {arg0} again',
+  '{arg0} 需要重新授权': '{arg0} requires authorization',
+  '{arg0} 连接失败': '{arg0} could not connect',
+  'iCloud 授权已失效，请重新授权': 'iCloud authorization expired. Sign in again.',
+  '请选择原 Apple 账号重新授权': 'Sign in with the original Apple Account.',
+  '请使用原 Apple 账号': 'Use your original account.',
+  '正在验证 Apple 账号': 'Verifying Apple Account',
+  'Apple 登录服务当前线路暂时不可用（HTTP 503）。请检查网络后重试。':
+      'Apple sign-in is unavailable on the current network route (HTTP 503). Check the connection and try again.',
+  '找不到原 iCloud 授权，请从连接编辑界面登录':
+      'Prior iCloud authorization is unavailable. Sign in from the connection editor.',
   '切换使用': 'Switch',
   '登录并使用': 'Sign in and connect',
   '删除连接配置？': 'Remove connection?',

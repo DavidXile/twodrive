@@ -65,6 +65,11 @@ pub(super) fn read(
         .timeout(Duration::from_secs(15));
     if backend.route == "direct" {
         builder = builder.no_proxy();
+    } else if let Some(proxy) = https_proxy_for_icloud(&backend.route) {
+        let proxy = reqwest::Proxy::https(proxy.to_string_lossy().as_ref())
+            .map_err(|_| anyhow::anyhow!("iCloud 容量查询的代理地址无效"))?
+            .no_proxy(reqwest::NoProxy::from_env());
+        builder = builder.proxy(proxy);
     }
     let client = builder.build().context("容量查询网络初始化失败")?;
     check()?;

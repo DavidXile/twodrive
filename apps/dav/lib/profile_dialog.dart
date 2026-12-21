@@ -13,12 +13,14 @@ class ProfileDialog extends StatefulWidget {
     this.client,
     this.initialAction,
     this.connectOnLogin = false,
+    this.reauthorize = false,
   });
   final Json? original;
   final List<Json> providers;
   final StorageClient? client;
   final String? initialAction;
   final bool connectOnLogin;
+  final bool reauthorize;
   @override
   State<ProfileDialog> createState() => _ProfileDialogState();
 }
@@ -296,6 +298,7 @@ class _ProfileDialogState extends State<ProfileDialog> {
           'kind': targetKind,
           'action': action['id'],
           'network_route': route,
+          if (widget.reauthorize) 'reauthorize': true,
           'file': ?file,
           for (final key in credentials) key: fields[key]!.text,
           for (final key
@@ -382,7 +385,9 @@ class _ProfileDialogState extends State<ProfileDialog> {
           }
         }
       });
-      if (authenticated && (widget.connectOnLogin || saveOnSuccess)) {
+      if (authenticated && widget.reauthorize) {
+        Navigator.pop(context, <String, dynamic>{'authenticated': true});
+      } else if (authenticated && (widget.connectOnLogin || saveOnSuccess)) {
         saveProfile(true);
       }
     } catch (e) {
@@ -394,8 +399,119 @@ class _ProfileDialogState extends State<ProfileDialog> {
     }
   }
 
+  Widget _buildReauthorization() {
+    final action = ((provider?['actions'] as List?) ?? [])
+        .cast<Json>()
+        .where((a) => a['id'] == provider?['login_action'])
+        .firstOrNull;
+    final credentials = action == null
+        ? const <String>[]
+        : credentialFields(action);
+    final theme = Theme.of(context);
+    return AlertDialog(
+      title: Text(tr('重新授权 {arg0}', [widget.original?['name']])),
+      contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 12),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                tr('请使用原 Apple 账号'),
+                style: theme.textTheme.bodyMedium,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              for (final field in providerFields)
+                if (credentials.contains(field['key'])) ...[
+                  const SizedBox(height: 16),
+                  _reauthorizationField(field, action!),
+                ],
+              if (actionMessage != null) ...[
+                const SizedBox(height: 16),
+                Semantics(
+                  liveRegion: true,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.errorContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      tr(actionMessage!),
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (runningAction) ...[
+                const SizedBox(height: 16),
+                LinearProgressIndicator(semanticsLabel: tr('正在验证 Apple 账号')),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: runningAction
+              ? (activeActionRequest == null ? null : cancelProviderAction)
+              : () => Navigator.pop(context),
+          child: Text(tr(runningAction ? '取消当前操作' : '取消')),
+        ),
+        FilledButton(
+          onPressed: runningAction || action == null || widget.client == null
+              ? null
+              : () => providerAction(action),
+          child: Text(tr('登录 iCloud Drive')),
+        ),
+      ],
+    );
+  }
+
+  Widget _reauthorizationField(Json field, Json action) {
+    final key = field['key'] as String;
+    final label = tr(field['label'] as String);
+    final secret = field['secret'] == true;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ExcludeSemantics(
+          child: Text(label, style: Theme.of(context).textTheme.labelLarge),
+        ),
+        const SizedBox(height: 6),
+        Semantics(
+          label: label,
+          child: TextField(
+            key: ValueKey('profile-$key'),
+            controller: fields[key],
+            enabled: !runningAction,
+            obscureText: secret,
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType: secret
+                ? TextInputType.text
+                : TextInputType.emailAddress,
+            textInputAction: secret
+                ? TextInputAction.done
+                : TextInputAction.next,
+            onSubmitted: secret ? (_) => providerAction(action) : null,
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
-  Widget build(BuildContext context) => AlertDialog(
+  Widget build(BuildContext context) =>
+      widget.reauthorize ? _buildReauthorization() : _buildProfile();
+
+  Widget _buildProfile() => AlertDialog(
     title: Text(widget.original == null ? tr('添加连接') : tr('编辑连接')),
     content: SizedBox(
       width: 540,
