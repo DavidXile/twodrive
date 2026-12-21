@@ -20,6 +20,14 @@ u.IsWindowVisible.argtypes = [w.HWND]
 u.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
 u.GetPropW.restype = w.HANDLE
 u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+u.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
+u.GetWindowLongW.argtypes = [w.HWND, c.c_int]
+u.GetWindow.argtypes = [w.HWND, w.UINT]
+u.GetWindow.restype = w.HWND
+u.ShowWindow.argtypes = [w.HWND, c.c_int]
+u.IsZoomed.argtypes = [w.HWND]
+u.IsIconic.argtypes = [w.HWND]
+u.SetProcessDPIAware()
 u.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 u.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 u.GetForegroundWindow.restype = w.HWND
@@ -90,6 +98,28 @@ with tempfile.TemporaryDirectory(prefix='td-ui-') as directory:
                 time.sleep(.1)
             time.sleep(1)
             assert not u.IsWindowVisible(hwnd), 'background startup showed a window'
+            # Minimize a maximized workspace. Restoring it once would return
+            # to maximized, so a popup resize can inherit the wrong client area.
+            u.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            assert u.IsZoomed(hwnd), 'fixture did not maximize'
+            u.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            assert u.IsIconic(hwnd), 'fixture did not minimize'
+            assert u.PostMessageW(hwnd, 0x8000+41, 0, 0x007B)  # WM_CONTEXTMENU
+            deadline = time.monotonic()+4
+            while not (u.IsWindowVisible(hwnd) and not u.IsIconic(hwnd)
+                       and u.GetWindowLongW(hwnd, -16) & 0x80000000):  # WS_POPUP
+                assert time.monotonic() < deadline, 'right-click did not open the popup'
+                time.sleep(.02)
+            parent, client, view = w.RECT(), w.RECT(), w.RECT()
+            assert u.GetWindowRect(hwnd, c.byref(parent))
+            assert u.GetClientRect(hwnd, c.byref(client))
+            assert u.GetClientRect(u.GetWindow(hwnd, 5), c.byref(view))  # GW_CHILD
+            outer = (parent.right - parent.left, parent.bottom - parent.top)
+            assert not u.IsZoomed(hwnd), f'tray retained maximize state: {outer}, {client.right}x{client.bottom}'
+            assert (view.right, view.bottom) == (client.right, client.bottom) == outer, (
+                f'Flutter view {view.right}x{view.bottom}, client {client.right}x{client.bottom}, popup {outer}')
+            assert u.PostMessageW(hwnd, 0x100, 0x1b, 0)
+            wait_visible(hwnd, False, 'right-click popup did not dismiss')
             positions=[]
             for cycle, visible in enumerate([True, False]*3, 1):
                 time.sleep(.3)
@@ -121,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix='td-ui-') as directory:
             time.sleep(.4)
             assert u.PostMessageW(hwnd, 0x100, 0x1b, 0)
             wait_visible(hwnd, False, 'Escape notification did not dismiss panel')
-            print(json.dumps({'native_tray_toggle':True,'background_hidden':True,'stable_position':True,
+            print(json.dumps({'minimized_maximized_right_click':True,'native_tray_toggle':True,'background_hidden':True,'stable_position':True,
                 'outside_focus_dismiss':True,'escape_notification_dismiss':True,
                 'boundary':'Shell notification message simulation; no hardware input or cloud profile'}))
         except BaseException:

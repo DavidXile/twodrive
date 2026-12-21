@@ -28,6 +28,20 @@ def run(args):
         profiles = []
         payloads = {}
         try:
+            if os.name == 'nt':
+                # Both APPDATA and the custom state are inside the fixture.
+                state = root / 'custom state 账号'
+                engine = desktop.Engine(args.engine, args.peer, root, state_path=state)
+                entry = root / 'config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.vbs'
+                assert not engine.call('status')['autostart']
+                engine.call('autostart', {'enabled': True})
+                command = entry.read_text(encoding='utf-16').replace('""', '"')
+                assert f'--background --state "{state}"' in command, 'login must reopen the custom state'
+                engine.call('autostart', {'enabled': False})
+                assert not entry.exists()
+                engine.close()
+                engine = None
+                report['checks']['login_launcher_preserves_custom_state'] = True
             for name in ['a', 'b']:
                 share = root / ('share-' + name)
                 share.mkdir()

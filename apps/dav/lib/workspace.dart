@@ -321,10 +321,15 @@ class _WorkspaceState extends State<Workspace>
       c.setView(visible: false);
       await windowManager.hide();
       setState(() => panel = true);
-      await windowManager.setFullScreen(false);
-      await windowManager.unmaximize();
-      for (var i = 0; i < 20 && await windowManager.isMaximized(); i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+      // The Windows runner converts the hidden window to a popup directly.
+      // SC_RESTORE is asynchronous and may restore a minimized workspace
+      // to maximized just as the popup receives its final bounds.
+      if (!Platform.isWindows) {
+        await windowManager.setFullScreen(false);
+        await windowManager.unmaximize();
+        for (var i = 0; i < 20 && await windowManager.isMaximized(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
       }
       await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
       await windowManager.setSkipTaskbar(true);

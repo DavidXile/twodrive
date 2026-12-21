@@ -1113,8 +1113,18 @@ impl App {
                     #[cfg(windows)]
                     {
                         let escaped = launcher.replace('"', "\"\"");
+                        // The desktop shortcut can select a non-default account directory.
+                        // WScript expands %variables% and Windows treats a trailing
+                        // backslash before a quote as an escape.
+                        let state = std::path::absolute(&self.args.state)?;
+                        let state = state.to_str().context("invalid state path")?;
+                        ensure!(
+                            !state.contains(['\n', '\r', '%', '"']),
+                            "unsupported state path"
+                        );
+                        let suffix = if state.ends_with('\\') { "." } else { "" };
                         let script = format!(
-                            "CreateObject(\"WScript.Shell\").Run \"\"\"{escaped}\"\" --background\", 0, False\r\n"
+                            "CreateObject(\"WScript.Shell\").Run \"\"\"{escaped}\"\" --background --state \"\"{state}{suffix}\"\"\", 0, False\r\n"
                         );
                         let bytes: Vec<u8> = std::iter::once(0xfeffu16)
                             .chain(script.encode_utf16())

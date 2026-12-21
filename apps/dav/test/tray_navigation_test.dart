@@ -76,7 +76,13 @@ void main() {
       'kind': 'upload',
       'state': ?state,
     };
-    final workBackup = {'state': 'scanning', 'folders': 1};
+    final workBackup = <String, Object>{
+      'state': 'scanning',
+      'folders': 1,
+      'scanned_directories': 5,
+      'scanned_entries': 92,
+      'last_error': 'Work failure',
+    };
     final workCache = {'pending': 0};
     final active = <Map<String, Object>>[];
     final waiting = <Map<String, Object>>[];
@@ -93,7 +99,8 @@ void main() {
           'cache': workCache,
         },
       ],
-      'backup': workBackup,
+      // A previous top-level response must not override the selected account.
+      'backup': {'last_error': 'Stale failure'},
       'overall': {
         'syncing': true,
         'active': active,
@@ -140,6 +147,9 @@ void main() {
     }
     expect(find.text('正在扫描备份'), findsOneWidget);
 
+    expect(find.text('已扫描 5 个目录 · 已检查 92 项'), findsOneWidget);
+    expect(find.textContaining('Work failure'), findsOneWidget);
+    expect(find.textContaining('Stale failure'), findsNothing);
     waiting.add(row('waiting.zip', state: '等待同步'));
     workCache['pending'] = 1;
     client.notifyListeners();
@@ -173,6 +183,7 @@ void main() {
     }
 
     await switchTo('Home');
+    expect(find.textContaining('Work failure'), findsNothing);
     expect(find.text('work-backup.zip'), findsNothing);
     expect(find.text('home-download.zip'), findsOneWidget);
     expect(find.text('正在同步'), findsOneWidget);

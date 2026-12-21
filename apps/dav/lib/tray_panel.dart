@@ -373,7 +373,10 @@ class TrayPanel extends StatelessWidget {
                     scanProgress,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.blueGrey, fontSize: 12),
+                    style: const TextStyle(
+                      color: Colors.blueGrey,
+                      fontSize: 12,
+                    ),
                   ),
                 StorageUsageView(
                   ring: true,
