@@ -394,8 +394,20 @@ impl Backend {
         version: Option<&str>,
         progress: Progress,
     ) -> anyhow::Result<MetadataEntry> {
+        self.upload_backup_path_with_intent(path, source, version, progress, || Ok(()))
+    }
+    /// A rejected pathname check must not leave a new ambiguous write in
+    /// the backup manifest. An existing provider journal owns its own replay.
+    pub fn upload_backup_path_with_intent(
+        &self,
+        path: &str,
+        source: &Path,
+        version: Option<&str>,
+        progress: Progress,
+        save_intent: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<MetadataEntry> {
         ensure!(self.backup_replace_supported(), "此连接不支持原路径备份");
-        self.manual_upload_path(path, source, version, progress)
+        self.manual_upload_with_intent(path, source, version, progress, save_intent)
     }
     pub fn upload_backup_version(
         &self,
@@ -516,8 +528,18 @@ impl Backend {
         version: Option<&str>,
         progress: Progress,
     ) -> anyhow::Result<MetadataEntry> {
+        self.manual_upload_with_intent(path, source, version, progress, || Ok(()))
+    }
+    fn manual_upload_with_intent(
+        &self,
+        path: &str,
+        source: &Path,
+        version: Option<&str>,
+        progress: Progress,
+        save_intent: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<MetadataEntry> {
         if self.capabilities().conditional_upload {
-            return self.upload_path(path, source, version, progress);
+            return self.upload_with_intent(path, source, version, progress, save_intent);
         }
         self.check_write()?;
         valid_path(path)?;
@@ -540,6 +562,7 @@ impl Backend {
             current.as_ref().map(|m| m.remote_id.as_str()),
             version,
         )?;
+        save_intent()?;
         self.inner.manual_upload(
             path,
             source,
@@ -597,6 +620,16 @@ impl Backend {
         version: Option<&str>,
         progress: Progress,
     ) -> anyhow::Result<MetadataEntry> {
+        self.upload_with_intent(path, source, version, progress, || Ok(()))
+    }
+    fn upload_with_intent(
+        &self,
+        path: &str,
+        source: &Path,
+        version: Option<&str>,
+        progress: Progress,
+        save_intent: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<MetadataEntry> {
         valid_path(path)?;
         self.check_pause()?;
         self.check_write()?;
@@ -615,6 +648,7 @@ impl Backend {
         } else {
             ensure!(version.is_none(), "远端文件已移除，未重新创建");
         }
+        save_intent()?;
         let paused = self.paused.clone();
         let write_owner = self.clone();
         self.inner.upload_controlled(

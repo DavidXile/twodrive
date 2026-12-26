@@ -97,6 +97,21 @@ impl Database {
 // Use the caller's write transaction when pin flags and derived state must
 // become durable together. Normal Linux and native claim semantics stay distinct.
 pub(super) fn recompute_in(conn: &rusqlite::Connection, native: bool) -> anyhow::Result<()> {
+    // No explicit or inherited pins, and every clean record already has its
+    // unpinned state. Avoid sorting and rewriting the whole account after each
+    // shallow refresh. Check under the caller's writer transaction, never
+    // cache this decision across commits. Uncertain states take the full path.
+    let needs_work: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files
+         WHERE pin_explicit <> 0 OR pin_origin_remote_id IS NOT NULL
+            OR (state NOT IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict', 'error')
+                AND state <> CASE WHEN cache_path IS NULL THEN 'online_only' ELSE 'cached' END))",
+        [],
+        |row| row.get(0),
+    )?;
+    if !needs_work {
+        return Ok(());
+    }
     let mut stmt = conn.prepare(
             "SELECT remote_id, path, pin_explicit, pin_inheritance_blocked FROM files ORDER BY length(path), path",
         ).context("pin inheritance: preparing records")?;
@@ -119,6 +134,23 @@ pub(super) fn recompute_in(conn: &rusqlite::Connection, native: bool) -> anyhow:
         .map(|(remote_id, path, explicit, _)| (path.clone(), explicit.then(|| remote_id.clone())))
         .collect::<HashMap<_, _>>();
 
+    let mut update = conn.prepare(
+        r#"
+        UPDATE files
+        SET pin_origin_remote_id = ?1,
+            release_pending = CASE WHEN ?2 = 1 THEN 0 ELSE release_pending END,
+            state = CASE
+                WHEN state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict', 'error') THEN state
+                WHEN ?4 = 1 AND state='hydrating' THEN state
+                WHEN ?2 = 1 AND is_dir = 1 THEN 'pinned'
+                WHEN ?2 = 1 AND cache_path IS NOT NULL THEN 'pinned'
+                WHEN ?2 = 1 THEN CASE WHEN ?4=1 THEN 'online_only' ELSE 'hydrating' END
+                WHEN cache_path IS NOT NULL THEN 'cached'
+                ELSE 'online_only'
+            END
+        WHERE remote_id = ?3
+        "#,
+    ).context("pin inheritance: preparing update")?;
     for (remote_id, path, explicit, inheritance_blocked) in records {
         let origin = if explicit || inheritance_blocked {
             None
@@ -138,24 +170,9 @@ pub(super) fn recompute_in(conn: &rusqlite::Connection, native: bool) -> anyhow:
             origin
         };
         let effective = explicit || origin.is_some();
-        conn.execute(
-                r#"
-                UPDATE files
-                SET pin_origin_remote_id = ?1,
-                    release_pending = CASE WHEN ?2 = 1 THEN 0 ELSE release_pending END,
-                    state = CASE
-                        WHEN state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict', 'error') THEN state
-                        WHEN ?4 = 1 AND state='hydrating' THEN state
-                        WHEN ?2 = 1 AND is_dir = 1 THEN 'pinned'
-                        WHEN ?2 = 1 AND cache_path IS NOT NULL THEN 'pinned'
-                        WHEN ?2 = 1 THEN CASE WHEN ?4=1 THEN 'online_only' ELSE 'hydrating' END
-                        WHEN cache_path IS NOT NULL THEN 'cached'
-                        ELSE 'online_only'
-                    END
-                WHERE remote_id = ?3
-                "#,
-                params![origin, effective as i64, remote_id, native as i64],
-            ).context("pin inheritance: updating record")?;
+        update
+            .execute(params![origin, effective as i64, remote_id, native as i64])
+            .context("pin inheritance: updating record")?;
     }
     Ok(())
 }

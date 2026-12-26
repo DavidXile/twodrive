@@ -392,6 +392,24 @@ impl Database {
             .collect()
     }
 
+    /// Retire an already satisfied move without updating the upload baseline.
+    /// The dirty file may have changed since the remote destination was read.
+    pub fn retire_verified_file_move(&self, record: &FileRecord) -> anyhow::Result<bool> {
+        Ok(self.connect()?.execute(
+            "DELETE FROM pending_metadata_operations
+             WHERE local_id = ?1 AND kind = 'move' AND path = ?2
+               AND EXISTS (SELECT 1 FROM files WHERE remote_id = ?1 AND path = ?2
+                 AND cloud_remote_id = ?3 AND etag = ?4 AND etag <> ''
+                 AND is_dir = 0 AND state = 'dirty')",
+            params![
+                record.metadata.remote_id,
+                record.metadata.path,
+                record.cloud_remote_id,
+                record.metadata.etag
+            ],
+        )? == 1)
+    }
+
     pub fn complete_metadata_operation(
         &self,
         local_id: &str,
@@ -677,19 +695,24 @@ impl Database {
     ) -> anyhow::Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cloud_id: Option<Option<String>> = tx
+        let tombstone: Option<(Option<String>, bool)> = tx
             .query_row(
-                "SELECT cloud_remote_id FROM pending_deletes WHERE local_id = ?1",
-                params![local_id],
-                |row| row.get(0),
+                "SELECT cloud_remote_id, upload_target_id IS NOT NULL
+                    AND upload_target_id IS cloud_remote_id AND upload_path IS ?2
+                 FROM pending_deletes WHERE local_id = ?1",
+                params![local_id, uploaded.path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(cloud_id) = cloud_id else {
+        let Some((cloud_id, replaces_target)) = tombstone else {
             return Ok(false);
         };
-        if cloud_id
-            .as_deref()
-            .is_some_and(|id| id != uploaded.remote_id)
+        // A bound overwrite advances the deleted target's snapshot. A
+        // separately uploaded conflict copy still needs its own cleanup.
+        if !replaces_target
+            && cloud_id
+                .as_deref()
+                .is_some_and(|id| id != uploaded.remote_id)
         {
             tx.execute(
                 "INSERT INTO pending_deletes(remote_id, cloud_remote_id, path, queued_unix)

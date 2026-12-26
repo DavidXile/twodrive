@@ -2073,3 +2073,231 @@ fn older_directory_fetch_cannot_overwrite_a_newer_cross_owner_commit() {
             .unwrap()
     );
 }
+
+#[test]
+fn review_listing_started_before_creation_keeps_acked_upload() -> anyhow::Result<()> {
+    let t = TestDatabase::new("listing-before-upload");
+    let db = &t.db;
+    let generation = db.begin_directory_refresh("/")?;
+    let snapshot = Vec::new();
+    let cache = t.root.join("cache");
+    fs::write(&cache, b"new")?;
+    let id = "local-upload-late-list";
+    db.create_local_file(id, "/new", &cache)?;
+    db.mark_dirty_with_size(id, 3)?;
+    assert!(db.begin_upload(&db.get_by_path("/new")?.unwrap())?);
+    let uploaded = MetadataEntry::new_file("new-id", "/new", 3, 1, "v1");
+    let ack = db.commit_uploaded(id, "/new", &uploaded, &cache)?;
+    assert_eq!(ack.state, FileState::Cached);
+    let accepted = db.reconcile_directory_metadata("/", &snapshot, generation)?;
+    assert!(!accepted);
+    assert!(
+        db.get_by_path("/new")?.is_some(),
+        "newly acknowledged file disappeared, old listing accepted = {accepted}"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_upload_supersedes_stale_ancestor_and_parent_but_not_later_deletion() -> anyhow::Result<()>
+{
+    let t = TestDatabase::new("nested-list-before-ack");
+    let db = &t.db;
+    add_dir(db, "folder", "/folder");
+    let old = MetadataEntry::new_file("snapshot-a", "/folder/doc", 1, 1, "v1");
+    db.upsert_metadata(&old)?;
+    let other = Database::new(db.path());
+    let parent = other.begin_directory_refresh("/folder")?;
+    let root = other.begin_directory_refresh("/")?;
+    let sibling = other.begin_directory_refresh("/sibling")?;
+    let cache = t.root.join("nested");
+    fs::write(&cache, b"BB")?;
+    db.mark_cached("snapshot-a", &cache)?;
+    db.mark_dirty_with_size("snapshot-a", 2)?;
+    let claim = db.get_by_path("/folder/doc")?.unwrap();
+    assert!(db.begin_upload(&claim)?);
+    let new = MetadataEntry::new_file("snapshot-b", "/folder/doc", 2, 2, "v2");
+    db.commit_claimed_upload(&claim, &new, &cache)?;
+    assert!(!other.reconcile_directory_metadata("/folder", &[old], parent)?);
+    assert!(!other.reconcile_directory_metadata("/", &[], root)?);
+    assert!(other.reconcile_directory_metadata("/sibling", &[], sibling)?);
+    let current = other.get_by_path("/folder/doc")?.unwrap();
+    assert_eq!(current.cloud_remote_id.as_deref(), Some("snapshot-b"));
+    assert_eq!(current.metadata.etag, "v2");
+    assert_eq!(current.state, FileState::Cached);
+    assert_eq!(fs::read(current.cache_path.unwrap())?, b"BB");
+    let fresh = other.begin_directory_refresh("/folder")?;
+    assert!(other.reconcile_directory_metadata("/folder", &[], fresh)?);
+    assert!(db.get_by_path("/folder/doc")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn review_changed_snapshot_advances_baseline_without_consuming_newer_write() -> anyhow::Result<()> {
+    let t = TestDatabase::new("snapshot-upload-reopened");
+    let db = &t.db;
+    let cache = t.root.join("edited");
+    let first = MetadataEntry::new_file("snapshot-a", "/a", 1, 1, "v1");
+    db.upsert_metadata(&first)?;
+    fs::write(&cache, b"BB")?;
+    db.mark_cached("snapshot-a", &cache)?;
+    db.mark_dirty_with_size("snapshot-a", 2)?;
+    let claim = db.get_by_path("/a")?.unwrap();
+    assert!(db.begin_upload(&claim)?);
+    assert!(db.begin_cached_write(&claim)?);
+    fs::write(&cache, b"CCC")?;
+    let second = MetadataEntry::new_file("snapshot-b", "/a", 2, 2, "v2");
+    let current = db.commit_claimed_upload(&claim, &second, &cache)?;
+    assert_eq!(current.state, FileState::Writing);
+    assert_eq!(current.cloud_remote_id.as_deref(), Some("snapshot-b"));
+    assert_eq!(current.metadata.etag, "v2");
+    db.mark_dirty_with_size("snapshot-a", 3)?;
+    let next = db.get_by_path("/a")?.unwrap();
+    assert!(db.begin_upload(&next)?);
+    // A delayed duplicate must not retire the new claim, even on the same path.
+    let stale = db.commit_claimed_upload(&claim, &second, &cache)?;
+    assert_eq!(stale.state, FileState::Uploading);
+    let third = MetadataEntry::new_file("snapshot-c", "/a", 3, 3, "v3");
+    let saved = db.commit_claimed_upload(&next, &third, &cache)?;
+    assert_eq!(saved.state, FileState::Cached);
+    assert_eq!(saved.cloud_remote_id.as_deref(), Some("snapshot-c"));
+    assert_eq!(saved.metadata.etag, "v3");
+    assert_eq!(fs::read(saved.cache_path.unwrap())?, b"CCC");
+    assert!(db.pending_deletes()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn review_late_receipt_cannot_rebind_a_changed_baseline_or_wrong_path() -> anyhow::Result<()> {
+    for (id, etag, path) in [
+        ("snapshot-a", "external-edit", "/a"),
+        ("replacement", "v1", "/a"),
+        ("snapshot-a", "v1", "/other"),
+    ] {
+        let t = TestDatabase::new("snapshot-foreign-ack");
+        let db = &t.db;
+        let cache = t.root.join("local");
+        db.upsert_metadata(&MetadataEntry::new_file("snapshot-a", "/a", 1, 1, "v1"))?;
+        fs::write(&cache, b"BB")?;
+        db.mark_cached("snapshot-a", &cache)?;
+        db.mark_dirty_with_size("snapshot-a", 2)?;
+        let claim = db.get_by_path("/a")?.unwrap();
+        assert!(db.begin_upload(&claim)?);
+        db.bind_cloud_identity("snapshot-a", id, etag)?;
+        let receipt = MetadataEntry::new_file("snapshot-b", path, 2, 2, "v2");
+        let current = db.commit_claimed_upload(&claim, &receipt, &cache)?;
+        assert_eq!(current.cloud_remote_id.as_deref(), Some(id));
+        assert_eq!(current.metadata.etag, etag);
+        assert_eq!(current.state, FileState::Uploading);
+        assert_eq!(fs::read(&cache)?, b"BB");
+        assert!(db.pending_deletes()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn perf_descendant_ranges_preserve_literal_names_siblings_and_pending_moves() -> anyhow::Result<()>
+{
+    let t = TestDatabase::new("literal-directory-range");
+    let db = &t.db;
+    add_dir(db, "dir", "/量%_[x]");
+    add_file(db, "nested", "/量%_[x]/deep/🦀");
+    add_file(db, "child", "/量%_[x]/child");
+    let lower = MetadataEntry::new_file("lower", "/量%_[x].", 1, 1, "v");
+    let upper = MetadataEntry::new_file("upper", "/量%_[x]0", 1, 1, "v");
+    db.upsert_metadata_batch([&lower, &upper])?;
+    assert_eq!(db.list_descendants("/")?.len(), 5);
+    let descendants: Vec<_> = db
+        .list_descendants("/量%_[x]/")?
+        .into_iter()
+        .map(|row| row.metadata.remote_id)
+        .collect();
+    assert_eq!(descendants, ["child", "nested"]);
+
+    let cache = t.root.join("safe");
+    fs::write(&cache, b"data")?;
+    db.mark_cached("child", &cache)?;
+    let conn = Connection::open(db.path())?;
+    conn.execute(
+        "INSERT INTO pending_metadata_operations(local_id,kind,path,queued_unix)
+         VALUES ('nested','move','/量%_[x]/deep/🦀',1)",
+        [],
+    )?;
+    let entries = [lower, upper];
+    assert!(db.reconcile_directory_metadata("/", &entries, db.begin_directory_refresh("/")?)?);
+    assert!(db.get_by_remote_id("dir")?.is_some());
+    assert!(db.get_by_remote_id("child")?.is_some());
+    conn.execute(
+        "DELETE FROM pending_metadata_operations WHERE local_id='nested'",
+        [],
+    )?;
+    assert!(db.reconcile_directory_metadata("/", &entries, db.begin_directory_refresh("/")?)?);
+    assert!(db.get_by_remote_id("dir")?.is_none());
+    assert!(db.get_by_remote_id("nested")?.is_none());
+    assert!(db.get_by_remote_id("child")?.is_none());
+    assert!(db.get_by_remote_id("lower")?.is_some());
+    assert!(db.get_by_remote_id("upper")?.is_some());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM retired_cache", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert!(cache.is_file());
+    Ok(())
+}
+
+#[test]
+fn perf_unpinned_inventory_avoids_rewrites_but_repairs_stale_policy() -> anyhow::Result<()> {
+    let t = TestDatabase::new("no-pin-rewrite");
+    let db = &t.db;
+    add_dir(db, "folder", "/folder");
+    add_file(db, "cloud", "/folder/doc");
+    add_file(db, "cached", "/folder/cached");
+    let cache = t.root.join("data");
+    fs::write(&cache, b"data")?;
+    db.mark_cached("cached", &cache)?;
+    db.create_local_file("local-upload-edit", "/edit", &t.root.join("editing"))?;
+    let conn = Connection::open(db.path())?;
+    conn.execute_batch(
+        "CREATE TRIGGER reject_pin_rewrite BEFORE UPDATE OF pin_origin_remote_id ON files
+         BEGIN SELECT RAISE(ABORT,'unexpected pin rewrite'); END;",
+    )?;
+    db.recompute_pin_inheritance()?;
+    conn.execute_batch(
+        "DROP TRIGGER reject_pin_rewrite;
+         UPDATE files SET pin_origin_remote_id='lost-parent', state='pinned' WHERE remote_id='cloud';",
+    )?;
+    db.recompute_pin_inheritance()?;
+    let cloud = db.get_by_remote_id("cloud")?.unwrap();
+    assert!(cloud.pin_origin_remote_id.is_none());
+    assert_eq!(cloud.state, FileState::OnlineOnly);
+    db.mark_state("cached", FileState::OnlineOnly)?;
+    db.recompute_pin_inheritance()?;
+    assert_eq!(
+        db.get_by_remote_id("cached")?.unwrap().state,
+        FileState::Cached
+    );
+    db.mark_pinned("folder")?;
+    assert_eq!(
+        db.get_by_remote_id("cloud")?.unwrap().state,
+        FileState::Hydrating
+    );
+    assert_eq!(
+        db.get_by_remote_id("cached")?.unwrap().state,
+        FileState::Pinned
+    );
+    db.mark_unpinned("folder")?;
+    assert_eq!(
+        db.get_by_remote_id("cloud")?.unwrap().state,
+        FileState::OnlineOnly
+    );
+    assert_eq!(
+        db.get_by_remote_id("cached")?.unwrap().state,
+        FileState::Cached
+    );
+    assert_eq!(
+        db.get_by_remote_id("local-upload-edit")?.unwrap().state,
+        FileState::Writing
+    );
+    Ok(())
+}

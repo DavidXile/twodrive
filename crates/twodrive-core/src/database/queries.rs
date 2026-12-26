@@ -75,21 +75,23 @@ impl Database {
 
     pub fn list_descendants(&self, path: &str) -> anyhow::Result<Vec<FileRecord>> {
         let normalized = normalize_cloud_path(path);
+        // Bound the BINARY path index to the exact slash-delimited prefix.
+        // The root's prefix is "/" itself, but the root is not its own child.
+        let stem = normalized.trim_end_matches('/');
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT remote_id, path, parent_path, name, is_dir, size, modified_unix, etag, state, cache_path, cache_accessed_unix, pin_explicit, pin_origin_remote_id, pin_inheritance_blocked, cloud_remote_id, local_mode
             FROM files
-            WHERE (
-                ?1 = '/' AND path <> '/' AND substr(path, 1, 1) = '/'
-            ) OR (
-                ?1 <> '/' AND substr(path, 1, length(?1) + 1) = ?1 || '/'
-            )
+            WHERE path >= ?1 AND path < ?2 AND path <> '/'
             ORDER BY path
             "#,
         )?;
         let records = stmt
-            .query_map(params![normalized], row_to_record)?
+            .query_map(
+                params![format!("{stem}/"), format!("{stem}0")],
+                row_to_record,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(records)
     }

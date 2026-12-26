@@ -181,22 +181,23 @@ pub fn recover_dirty_record<B: CloudBackend>(
             if db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
                 return Ok(true);
             }
-            let committed = match db.commit_uploaded(
-                &record.metadata.remote_id,
-                &record.metadata.path,
-                &uploaded,
-                &cache_path,
-            ) {
+            let committed = match db.commit_claimed_upload(&record, &uploaded, &cache_path) {
                 Ok(committed) => committed,
                 Err(err) => {
-                    if !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+                    // Only a detached create can have left an orphan. A new
+                    // snapshot ID after an overwrite is not a deletion intent.
+                    if !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)?
+                        && record.cloud_remote_id.is_none()
+                        && uploaded.path == record.metadata.path
+                        && db.get_by_remote_id(&record.metadata.remote_id)?.is_none()
+                    {
                         db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
                     }
                     return Err(err);
                 }
             };
             if committed.cloud_remote_id.as_deref() != Some(uploaded.remote_id.as_str()) {
-                db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
+                return Ok(false);
             }
             drop(cache_guard);
             if let Err(err) = db.finish_pending_releases() {
@@ -327,6 +328,27 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
         return Ok(false);
     }
     let result = (|| -> anyhow::Result<bool> {
+        // Older clients queued a revision as an orphan while a newer edit
+        // still held the preceding snapshot. Resolve that binding by object
+        // identity. Unavailable or ambiguous metadata cannot authorize a
+        // delete, nor can a lookup alone advance the edit's version baseline.
+        if delete.local_id.is_none()
+            && backend.uses_directory_metadata()
+            && let Some(id) = delete.cloud_remote_id.as_deref()
+            && let Some(bound) = db
+                .get_by_path(&delete.path)?
+                .and_then(|owner| owner.cloud_remote_id)
+        {
+            let live = backend.get_metadata(&bound)?;
+            anyhow::ensure!(
+                live.is_some_and(|entry| {
+                    !entry.is_dir && entry.path == delete.path && entry.remote_id == id
+                }),
+                "cannot verify ownership of a pending snapshot cleanup"
+            );
+            db.remove_pending_delete(&delete.remote_id)?;
+            return Ok(true);
+        }
         // File locks also protect a transfer/handle owned by another process. Claim
         // all retained cache files before remote deletion or unknown-upload replay.
         let mut cache_guards = Vec::new();
@@ -468,6 +490,24 @@ pub(crate) fn recover_pending_metadata_record<B: CloudBackend>(
                 .cloud_remote_id
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("move has no cloud identity"))?;
+            // Older clients queued a move back onto the same dirty file
+            // after a crash. Never use a different object or a later version
+            // at that path as the baseline for uploading our local bytes.
+            if !record.metadata.is_dir
+                && record.state == FileState::Dirty
+                && backend.uses_directory_metadata()
+                && let Some(target) = backend.get_metadata_by_path(&operation.path)?
+            {
+                anyhow::ensure!(
+                    !target.is_dir
+                        && target.path == operation.path
+                        && target.remote_id == cloud_remote_id
+                        && !target.etag.is_empty()
+                        && target.etag == record.metadata.etag,
+                    "pending move destination has a different identity or version"
+                );
+                return db.retire_verified_file_move(&record);
+            }
             backend.rename(cloud_remote_id, &operation.path)?
         }
     };
@@ -496,7 +536,10 @@ pub(crate) fn recover_interrupted_writes(db: &Database) -> anyhow::Result<()> {
         {
             db.mark_state(&record.metadata.remote_id, FileState::Dirty)?;
             db.mark_dirty_with_size(&record.metadata.remote_id, metadata.len())?;
-            if record.cloud_remote_id.is_some() {
+            // An interrupted in-place write has not renamed anything. A
+            // real rename already has a durable job. Only a formerly excluded
+            // file can have a deferred path change with no corresponding job.
+            if record.state == FileState::LocalOnly && record.cloud_remote_id.is_some() {
                 db.move_subtree_and_queue(&record.metadata.remote_id, &record.metadata.path)?;
             }
         }

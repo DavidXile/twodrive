@@ -94,6 +94,7 @@ class _WorkspaceState extends State<Workspace>
   int page = WorkspacePage.overview.index;
   _TransferSection? transferSection;
   final fileFilter = TextEditingController();
+  ({List<Json> source, String query, List<Json> matches})? _fileMatches;
   (String?, Object?)? _filterOwner;
   (String?, Object?) get fileOwner => (c.selected, c.profile?['revision']);
   bool _switchingFileTarget = false;
@@ -145,7 +146,9 @@ class _WorkspaceState extends State<Workspace>
     if (_filterOwner != fileOwner) {
       _filterOwner = fileOwner;
       fileFilter.clear();
+      _fileMatches = null;
     }
+    if (!identical(_fileMatches?.source, c.entries)) _fileMatches = null;
     if (mounted) {
       setState(() {});
     }
@@ -1151,14 +1154,30 @@ class _WorkspaceState extends State<Workspace>
     }
   }
 
+  List<Json> _filteredEntries() {
+    final source = c.entries;
+    final query = fileFilter.text.toLowerCase();
+    if (query.isEmpty) {
+      _fileMatches = null;
+      return source;
+    }
+    // StorageClient replaces the listing on refresh. Keep just the most
+    // recent search for this snapshot, never the contents of old directories.
+    final previous = _fileMatches;
+    var candidates = source;
+    if (previous != null && identical(previous.source, source)) {
+      if (query == previous.query) return previous.matches;
+      if (query.startsWith(previous.query)) candidates = previous.matches;
+    }
+    final matches = candidates
+        .where((e) => (e['name'] as String).toLowerCase().contains(query))
+        .toList(growable: false);
+    _fileMatches = (source: source, query: query, matches: matches);
+    return matches;
+  }
+
   Widget fileDirectory() {
-    final entries = c.entries
-        .where(
-          (e) => (e['name'] as String).toLowerCase().contains(
-            fileFilter.text.toLowerCase(),
-          ),
-        )
-        .toList();
+    final entries = _filteredEntries();
     final canActOnFiles = !c.busy && c.directoryReady;
     final directoryError = c.directoryError;
     final navigation = Row(
@@ -1534,7 +1553,8 @@ class _WorkspaceState extends State<Workspace>
                 icon: const Icon(Icons.close, size: 18),
               ),
             if (task != null &&
-                task.phase == TransferPhase.failed &&
+                (task.phase == TransferPhase.failed ||
+                    task.phase == TransferPhase.cancelled) &&
                 !task.view)
               IconButton(
                 tooltip: '重试传输',

@@ -30,7 +30,7 @@ def run(args):
         try:
             if os.name == 'nt':
                 # Both APPDATA and the custom state are inside the fixture.
-                state = root / 'custom state 账号'
+                state = root / 'custom state 账号 🧪'
                 engine = desktop.Engine(args.engine, args.peer, root, state_path=state)
                 entry = root / 'config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.lnk'
                 assert not engine.call('status')['autostart']
@@ -40,17 +40,18 @@ def run(args):
                 assert engine.call('status')['autostart'], 'legacy entry was not recognized'
                 assert engine.call('autostart', {'enabled': True})['autostart']
                 assert entry.is_file() and not legacy.exists()
-                # Ask the Windows shell to read the actual shortcut without executing it.
-                # A pwsh runner can pass incompatible module paths through Python
-                # to Windows PowerShell. Use only the framework and COM here.
+                # WScript.Shell round-trips arguments through the active ANSI
+                # code page. Read the saved Unicode link through Shell32 instead,
+                # without resolving or launching its target.
                 environment = {k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'}
                 environment['TEST_LINK'] = str(entry)
                 inspect = """
                     $ErrorActionPreference = 'Stop'
-                    $shell = [Activator]::CreateInstance([type]::GetTypeFromProgID('WScript.Shell'))
-                    $link = $shell.CreateShortcut($env:TEST_LINK)
+                    $shell = [Activator]::CreateInstance([type]::GetTypeFromProgID('Shell.Application'))
+                    $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($env:TEST_LINK))
+                    $link = $folder.ParseName([IO.Path]::GetFileName($env:TEST_LINK)).GetLink
                     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-                    [Console]::WriteLine($link.TargetPath)
+                    [Console]::WriteLine($link.Path)
                     [Console]::WriteLine($link.WorkingDirectory)
                     [Console]::WriteLine($link.Arguments)
                 """

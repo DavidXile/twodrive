@@ -3201,3 +3201,83 @@ fn shallow_mount_is_lazy_cache_aware_and_reads_while_metadata_is_stalled() {
     session.join();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn restart_after_writing_does_not_require_same_path_move() -> anyhow::Result<()> {
+    struct StrictMoves(MockBackend);
+    impl CloudBackend for StrictMoves {
+        fn uses_directory_metadata(&self) -> bool {
+            true
+        }
+        fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
+            self.0.list_all()
+        }
+        fn download(&self, id: &str) -> anyhow::Result<Vec<u8>> {
+            self.0.download(id)
+        }
+        fn upload(&self, path: &str, content: Vec<u8>) -> anyhow::Result<MetadataEntry> {
+            self.0.upload(path, content)
+        }
+        fn create_folder(&self, path: &str) -> anyhow::Result<MetadataEntry> {
+            self.0.create_folder(path)
+        }
+        fn rename(&self, id: &str, path: &str) -> anyhow::Result<MetadataEntry> {
+            anyhow::ensure!(
+                self.get_metadata_by_path(path)?.is_none(),
+                "destination already exists"
+            );
+            self.0.rename(id, path)
+        }
+        fn delete(&self, id: &str) -> anyhow::Result<()> {
+            self.0.delete(id)
+        }
+    }
+    let t = TestFs::new("review-restart");
+    let db = &t.fs.db;
+    let backend = StrictMoves(MockBackend::new());
+    let cache = t.root.join("local");
+    let id = "local-upload-review-restart";
+    fs::write(&cache, b"A")?;
+    db.create_local_file(id, "/example", &cache)?;
+    db.mark_dirty_with_size(id, 1)?;
+    assert_eq!(recover_dirty_uploads(db, &backend)?, 1);
+    assert!(db.begin_cached_write(&db.get_by_path("/example")?.unwrap())?);
+    fs::write(&cache, b"new")?;
+    recover_interrupted_writes(db)?;
+    assert!(db.pending_metadata_operations()?.is_empty());
+    // Simulate the durable move left by the old recovery code.
+    db.move_subtree_and_queue(id, "/example")?;
+    assert_eq!(db.pending_metadata_operations()?.len(), 1);
+    for _ in 0..2 {
+        recover_pending_metadata_operations(db, &backend)?;
+        recover_dirty_uploads(db, &backend)?;
+    }
+    assert_eq!(fs::read(&cache)?, b"new");
+    assert!(
+        db.pending_metadata_operations()?.is_empty(),
+        "same-path move is stuck"
+    );
+    let current = backend.get_metadata_by_path("/example")?.unwrap();
+    assert_eq!(backend.download(&current.remote_id)?, b"new");
+
+    // A real interrupted rename still has to move the cloud object.
+    assert!(db.begin_cached_write(&db.get_by_path("/example")?.unwrap())?);
+    db.move_subtree_and_queue(id, "/renamed")?;
+    recover_interrupted_writes(db)?;
+    assert_eq!(recover_pending_metadata_operations(db, &backend)?, 1);
+    assert!(backend.get_metadata_by_path("/example")?.is_none());
+    assert!(backend.get_metadata_by_path("/renamed")?.is_some());
+
+    // A new version at that destination must not satisfy a stale move.
+    db.move_subtree_and_queue(id, "/renamed")?;
+    let before = db.get_by_path("/renamed")?.unwrap();
+    backend.upload("/renamed", b"external".to_vec())?;
+    assert_eq!(recover_pending_metadata_operations(db, &backend)?, 0);
+    assert_eq!(db.pending_metadata_operations()?.len(), 1);
+    assert_eq!(
+        db.get_by_path("/renamed")?.unwrap().metadata.etag,
+        before.metadata.etag
+    );
+    assert_eq!(fs::read(cache)?, b"new");
+    Ok(())
+}

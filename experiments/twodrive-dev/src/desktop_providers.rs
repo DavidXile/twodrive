@@ -155,6 +155,31 @@ pub fn retain_secrets(p: &mut Profile, previous: Option<&Profile>, clear: bool) 
         p.options.clear();
     }
 }
+/// Only save_backups may change the strategy. Compare the prepared fields
+/// because the provider supplies defaults for login directories and roots.
+pub(super) fn retain_backup_strategy(
+    p: &mut Profile,
+    previous: Option<&Profile>,
+) -> anyhow::Result<()> {
+    let Some(old) = previous.filter(|old| old.id == p.id && old.kind == p.kind) else {
+        return Ok(());
+    };
+    let mode = old.option("backup_strategy");
+    let d = descriptor(&p.kind)?;
+    if d["capabilities"]["backup"] == true
+        && (mode == "replace"
+            || (mode == "versioned" && d["capabilities"]["versioned_backup"] == true))
+        && d["identity_fields"].as_array().is_some_and(|fields| {
+            fields.iter().all(|f| {
+                f.as_str()
+                    .is_some_and(|key| p.option(key) == old.option(key))
+            })
+        })
+    {
+        p.options.insert("backup_strategy".into(), json!(mode));
+    }
+    Ok(())
+}
 pub fn public_profile(p: &Profile) -> Value {
     let mut value = json!({"id":p.id,"revision":p.revision,"name":p.name,"kind":p.kind,
         "writable":editable(p),"mount_path":p.mount_path,"network_route":p.network_route});

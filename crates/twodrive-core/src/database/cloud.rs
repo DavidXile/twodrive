@@ -9,134 +9,6 @@ pub struct CloudIdentity {
     pub drive: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn item(id: &str, parent: Option<&str>, kind: &str) -> IndexedItem {
-        IndexedItem {
-            id: id.into(),
-            parent: parent.map(str::to_owned),
-            name: id.into(),
-            kind: kind.into(),
-            size: 10,
-            etag: "v1".into(),
-            modified: None,
-            deleted: false,
-        }
-    }
-    #[test]
-    fn atomic_delta_identity_moves_deletes_and_interrupted_rebuild() {
-        let root = tempfile::tempdir().unwrap();
-        let db = Database::new(root.path().join("db"));
-        db.init_cloud().unwrap();
-        let identity = CloudIdentity {
-            account: "a".into(),
-            drive: "d".into(),
-        };
-        let folder = item("folder", None, "folder");
-        let child = item("child", Some("folder"), "file");
-        db.cloud_begin(&identity).unwrap();
-        db.cloud_stage(&identity, &[folder.clone(), child.clone()])
-            .unwrap();
-        assert!(db.cloud_items(&identity).unwrap().is_empty());
-        assert!(db.cloud_delta(&identity).unwrap().is_none());
-        db.cloud_commit(&identity, "cursor1", true).unwrap();
-        let mut moved = child.clone();
-        moved.parent = None;
-        moved.name = "renamed".into();
-        moved.etag = "v2".into();
-        let mut deleted = folder;
-        deleted.deleted = true;
-        db.cloud_begin(&identity).unwrap();
-        db.cloud_stage(&identity, &[deleted, moved.clone()])
-            .unwrap();
-        assert_eq!(db.cloud_items(&identity).unwrap().len(), 2);
-        db.cloud_commit(&identity, "cursor2", false).unwrap();
-        assert_eq!(db.cloud_items(&identity).unwrap(), vec![moved.clone()]);
-        db.cloud_begin(&identity).unwrap();
-        db.cloud_stage(&identity, &[item("new", None, "file")])
-            .unwrap();
-        // Simulate process loss after any page: last committed index and cursor remain usable.
-        let reopened = Database::new(db.path());
-        reopened.init_cloud().unwrap();
-        assert_eq!(reopened.cloud_items(&identity).unwrap(), vec![moved]);
-        assert_eq!(
-            reopened.cloud_delta(&identity).unwrap().as_deref(),
-            Some("cursor2")
-        );
-        reopened.cloud_begin(&identity).unwrap();
-        reopened.cloud_stage(&identity, &[child]).unwrap();
-        assert!(reopened.cloud_commit(&identity, "", true).is_err());
-        assert_eq!(
-            reopened.cloud_delta(&identity).unwrap().as_deref(),
-            Some("cursor2")
-        );
-        reopened.cloud_commit(&identity, "cursor3", true).unwrap();
-        assert_eq!(reopened.cloud_items(&identity).unwrap()[0].name, "child");
-        let other = CloudIdentity {
-            account: "other".into(),
-            drive: "d".into(),
-        };
-        assert!(reopened.cloud_items(&other).unwrap().is_empty());
-    }
-    #[test]
-    fn duplicate_delta_last_occurrence_wins_and_nonempty_folder_is_retained() {
-        let root = tempfile::tempdir().unwrap();
-        let db = Database::new(root.path().join("db"));
-        db.init_cloud().unwrap();
-        let identity = CloudIdentity {
-            account: "a".into(),
-            drive: "d".into(),
-        };
-        let folder = item("folder", None, "folder");
-        db.cloud_stage(
-            &identity,
-            &[folder.clone(), item("child", Some("folder"), "file")],
-        )
-        .unwrap();
-        db.cloud_commit(&identity, "one", true).unwrap();
-        let mut tombstone = folder;
-        tombstone.deleted = true;
-        db.cloud_stage(&identity, &[tombstone]).unwrap();
-        db.cloud_commit(&identity, "two", false).unwrap();
-        assert_eq!(db.cloud_items(&identity).unwrap().len(), 2);
-        let mut child = item("child", None, "file");
-        child.deleted = true;
-        db.cloud_stage(&identity, &[child]).unwrap();
-        let restored = item("child", None, "file");
-        db.cloud_stage(&identity, std::slice::from_ref(&restored))
-            .unwrap();
-        db.cloud_commit(&identity, "three", false).unwrap();
-        assert!(db.cloud_items(&identity).unwrap().contains(&restored));
-        // The retained tombstone must survive a refresh boundary: once the child
-        // moves away, the folder disappears even without a repeated folder tombstone.
-        assert_eq!(db.cloud_items(&identity).unwrap(), vec![restored]);
-    }
-    #[test]
-    fn cursor_write_failure_rolls_back_corresponding_item_changes() {
-        let root = tempfile::tempdir().unwrap();
-        let db = Database::new(root.path().join("db"));
-        db.init_cloud().unwrap();
-        let identity = CloudIdentity {
-            account: "a".into(),
-            drive: "d".into(),
-        };
-        let original = item("old", None, "file");
-        db.cloud_stage(&identity, std::slice::from_ref(&original))
-            .unwrap();
-        db.cloud_commit(&identity, "old-cursor", true).unwrap();
-        db.cloud_stage(&identity, &[item("new", None, "file")])
-            .unwrap();
-        db.connect().unwrap().execute_batch("CREATE TRIGGER fail_cursor BEFORE INSERT ON cloud_delta BEGIN SELECT RAISE(ABORT,'injected transaction failure'); END;").unwrap();
-        assert!(db.cloud_commit(&identity, "new-cursor", true).is_err());
-        assert_eq!(db.cloud_items(&identity).unwrap(), vec![original]);
-        assert_eq!(
-            db.cloud_delta(&identity).unwrap().as_deref(),
-            Some("old-cursor")
-        );
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IndexedItem {
     pub id: String,
@@ -268,5 +140,133 @@ impl Database {
             r.get::<_, String>(0)
         })?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn item(id: &str, parent: Option<&str>, kind: &str) -> IndexedItem {
+        IndexedItem {
+            id: id.into(),
+            parent: parent.map(str::to_owned),
+            name: id.into(),
+            kind: kind.into(),
+            size: 10,
+            etag: "v1".into(),
+            modified: None,
+            deleted: false,
+        }
+    }
+    #[test]
+    fn atomic_delta_identity_moves_deletes_and_interrupted_rebuild() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::new(root.path().join("db"));
+        db.init_cloud().unwrap();
+        let identity = CloudIdentity {
+            account: "a".into(),
+            drive: "d".into(),
+        };
+        let folder = item("folder", None, "folder");
+        let child = item("child", Some("folder"), "file");
+        db.cloud_begin(&identity).unwrap();
+        db.cloud_stage(&identity, &[folder.clone(), child.clone()])
+            .unwrap();
+        assert!(db.cloud_items(&identity).unwrap().is_empty());
+        assert!(db.cloud_delta(&identity).unwrap().is_none());
+        db.cloud_commit(&identity, "cursor1", true).unwrap();
+        let mut moved = child.clone();
+        moved.parent = None;
+        moved.name = "renamed".into();
+        moved.etag = "v2".into();
+        let mut deleted = folder;
+        deleted.deleted = true;
+        db.cloud_begin(&identity).unwrap();
+        db.cloud_stage(&identity, &[deleted, moved.clone()])
+            .unwrap();
+        assert_eq!(db.cloud_items(&identity).unwrap().len(), 2);
+        db.cloud_commit(&identity, "cursor2", false).unwrap();
+        assert_eq!(db.cloud_items(&identity).unwrap(), vec![moved.clone()]);
+        db.cloud_begin(&identity).unwrap();
+        db.cloud_stage(&identity, &[item("new", None, "file")])
+            .unwrap();
+        // Simulate process loss after any page: last committed index and cursor remain usable.
+        let reopened = Database::new(db.path());
+        reopened.init_cloud().unwrap();
+        assert_eq!(reopened.cloud_items(&identity).unwrap(), vec![moved]);
+        assert_eq!(
+            reopened.cloud_delta(&identity).unwrap().as_deref(),
+            Some("cursor2")
+        );
+        reopened.cloud_begin(&identity).unwrap();
+        reopened.cloud_stage(&identity, &[child]).unwrap();
+        assert!(reopened.cloud_commit(&identity, "", true).is_err());
+        assert_eq!(
+            reopened.cloud_delta(&identity).unwrap().as_deref(),
+            Some("cursor2")
+        );
+        reopened.cloud_commit(&identity, "cursor3", true).unwrap();
+        assert_eq!(reopened.cloud_items(&identity).unwrap()[0].name, "child");
+        let other = CloudIdentity {
+            account: "other".into(),
+            drive: "d".into(),
+        };
+        assert!(reopened.cloud_items(&other).unwrap().is_empty());
+    }
+    #[test]
+    fn duplicate_delta_last_occurrence_wins_and_nonempty_folder_is_retained() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::new(root.path().join("db"));
+        db.init_cloud().unwrap();
+        let identity = CloudIdentity {
+            account: "a".into(),
+            drive: "d".into(),
+        };
+        let folder = item("folder", None, "folder");
+        db.cloud_stage(
+            &identity,
+            &[folder.clone(), item("child", Some("folder"), "file")],
+        )
+        .unwrap();
+        db.cloud_commit(&identity, "one", true).unwrap();
+        let mut tombstone = folder;
+        tombstone.deleted = true;
+        db.cloud_stage(&identity, &[tombstone]).unwrap();
+        db.cloud_commit(&identity, "two", false).unwrap();
+        assert_eq!(db.cloud_items(&identity).unwrap().len(), 2);
+        let mut child = item("child", None, "file");
+        child.deleted = true;
+        db.cloud_stage(&identity, &[child]).unwrap();
+        let restored = item("child", None, "file");
+        db.cloud_stage(&identity, std::slice::from_ref(&restored))
+            .unwrap();
+        db.cloud_commit(&identity, "three", false).unwrap();
+        assert!(db.cloud_items(&identity).unwrap().contains(&restored));
+        // The retained tombstone must survive a refresh boundary: once the child
+        // moves away, the folder disappears even without a repeated folder tombstone.
+        assert_eq!(db.cloud_items(&identity).unwrap(), vec![restored]);
+    }
+    #[test]
+    fn cursor_write_failure_rolls_back_corresponding_item_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::new(root.path().join("db"));
+        db.init_cloud().unwrap();
+        let identity = CloudIdentity {
+            account: "a".into(),
+            drive: "d".into(),
+        };
+        let original = item("old", None, "file");
+        db.cloud_stage(&identity, std::slice::from_ref(&original))
+            .unwrap();
+        db.cloud_commit(&identity, "old-cursor", true).unwrap();
+        db.cloud_stage(&identity, &[item("new", None, "file")])
+            .unwrap();
+        db.connect().unwrap().execute_batch("CREATE TRIGGER fail_cursor BEFORE INSERT ON cloud_delta BEGIN SELECT RAISE(ABORT,'injected transaction failure'); END;").unwrap();
+        assert!(db.cloud_commit(&identity, "new-cursor", true).is_err());
+        assert_eq!(db.cloud_items(&identity).unwrap(), vec![original]);
+        assert_eq!(
+            db.cloud_delta(&identity).unwrap().as_deref(),
+            Some("old-cursor")
+        );
     }
 }

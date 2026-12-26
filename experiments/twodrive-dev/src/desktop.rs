@@ -306,16 +306,22 @@ impl App {
     fn mount_state(&self, p: &Profile) -> PathBuf {
         self.state.dir.join(format!("mount-{}", p.id))
     }
+    fn ensure_profile_cache_resolved(&self, p: &Profile) -> anyhow::Result<()> {
+        let cache = self.cache(p, CacheRequest::Inspect)?;
+        ensure!(
+            cache["pending"] == 0 && cache["recovery_files"].as_u64().unwrap_or(0) == 0,
+            "此连接有待上传或恢复的缓存，请先处理后再移除配置或退出登录"
+        );
+        Ok(())
+    }
     fn cache(&self, p: &Profile, request: CacheRequest) -> anyhow::Result<Value> {
         let path = self.mount_state(p).join("mount.sqlite3");
-        if !path.exists() {
-            #[cfg(windows)]
-            return native_mount::cache_status(self, p);
-            #[cfg(all(target_os = "linux", feature = "mount"))]
-            if providers::uses_readonly_bridge(p) {
-                return native_mount::cache_status(self, p);
-            }
-            #[cfg(not(windows))]
+        if !path.try_exists()? {
+            // The former VFS can hold unsent changes before the first
+            // TwoDriveFS mount has created its SQLite database.
+            #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+            return native_mount::profile_cache_status(self, p, request);
+            #[cfg(not(any(windows, all(target_os = "linux", feature = "mount"))))]
             return Ok(json!({"bytes":0,"pending":0,"released":0}));
         }
         let db = if matches!(request, CacheRequest::Status) {
@@ -368,7 +374,7 @@ impl App {
             })
             .count()
             + deletes.len()
-            + db.pending_metadata_operations()?.len();
+            + db.pending_metadata_count()?;
         let bytes: u64 = records
             .iter()
             .filter_map(|r| r.cache_path.as_ref())
@@ -386,7 +392,7 @@ impl App {
         result["legacy_pending"] = json!(pending);
         #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
         {
-            let native = native_mount::cache_status(self, p)?;
+            let native = native_mount::profile_cache_status(self, p, request)?;
             result["pending"] = json!(pending as u64 + native["pending"].as_u64().unwrap_or(0));
             for key in [
                 "write_error",
@@ -754,38 +760,25 @@ impl App {
                 "path":a["mount_path"],"writable":a["writable"],"readonly":a["mount_readonly"],"failed":a["mount_failed"]})
             })
             .collect();
-        let gateway_dead = self
-            .gateway
-            .as_mut()
-            .is_some_and(|p| p.0.try_wait().ok().flatten().is_some());
-        let mount_dead = self
-            .mounted
-            .as_mut()
-            .is_some_and(|p| p.0.try_wait().ok().flatten().is_some());
-        if gateway_dead {
-            self.backend = None;
-        }
-        let cache = self.connected.as_ref().and_then(|profile| {
-            accounts
-                .iter()
-                .find(|account| account["profile"].as_str() == Some(profile.id.as_str()))
-                .map(|account| account["cache"].clone())
+        // Reuse only this poll's per-account observations. Rereading files
+        // here can mix two revisions of the same report in a single reply.
+        let active = self.connected.as_ref().and_then(|profile| {
+            accounts.iter().find(|account| {
+                account["profile"] == profile.id && account["revision"] == profile.revision
+            })
         });
-        let backup = self
-            .connected
-            .as_ref()
-            .map(|p| backup::report(&self.state, p))
-            .transpose()?;
-        let mount_activity: Value = self
-            .connected
-            .as_ref()
-            .and_then(|p| fs::read(self.mount_state(p).join("activity.json")).ok())
-            .and_then(|s| serde_json::from_slice(&s).ok())
-            .unwrap_or(json!({"active":[]}));
-        let backup_failed = self
-            .backup
-            .as_mut()
-            .is_some_and(|p| p.0.try_wait().ok().flatten().is_some());
+        let cache = active.map(|a| &a["cache"]);
+        let backup = active.map(|a| &a["backup"]);
+        let mount_activity = active
+            .map(|a| a["mount_activity"].clone())
+            .unwrap_or_else(|| json!({"active":[]}));
+        let gateway_dead = active.is_some_and(|a| a["gateway_failed"] == true);
+        let mount_dead = active.is_some_and(|a| a["mount_failed"] == true);
+        let backup_failed = active.is_some_and(|a| a["backup_failed"] == true);
+        let connections: Vec<_> = accounts.iter()
+            .filter(|a| a["connected"] == true)
+            .map(|a| json!({"id":a["profile"], "revision":a["revision"], "account_name":a["account_name"]}))
+            .collect();
         let network = self.network.snapshot();
         let mount_support = {
             #[cfg(windows)]
@@ -816,11 +809,11 @@ impl App {
             "sync_policy":twodrive_dev::sync_policy::SyncPolicy::load(&self.state.dir)?,
             "cfapi":self.native_runtime.status(&self.state)?,
             "connected":self.backend.is_some(),"profile":self.connected.as_ref().map(|p|&p.id),
-            "multi_connection":true,"storage_usage":true,"connections":self.config.profiles.iter().filter(|p|self.online(&p.id)).map(|p|json!({"id":p.id,"revision":p.revision,"account_name":self.account_name(p)})).collect::<Vec<_>>(),
+            "multi_connection":true,"storage_usage":true,"connections":connections,
             "mounted":self.mounted.is_some(),"mount_failed":mount_dead,"gateway_failed":gateway_dead,"mount_support":mount_support,
             "accounts":accounts,"overall":overall,"mounts":mounts,
             "cache":cache,"network":network,
-            "account_name": self.connected.as_ref().and_then(|p| self.account_name(p)),
+            "account_name": active.map(|a| &a["account_name"]),
             "autostart":self.autostart_enabled()?}),
         )
     }
@@ -932,6 +925,7 @@ impl App {
                 providers::retain_secrets(&mut p, previous, a["clear_password"] == true);
                 providers::prepare(&mut p, &self.state)?;
                 providers::validate(&p)?;
+                providers::retain_backup_strategy(&mut p, previous)?;
                 self.native_runtime
                     .retain_profile_binding(&self.state, previous, &mut p)?;
                 let mut next = self.config.clone();
@@ -948,10 +942,7 @@ impl App {
                 let id = string(a, "id")?;
                 ensure!(!self.online(id), "请先断开连接");
                 let p = self.profile(id)?;
-                ensure!(
-                    self.cache(&p, CacheRequest::Inspect)?["pending"] == 0,
-                    "此连接有待恢复的缓存，不能删除配置"
-                );
+                self.ensure_profile_cache_resolved(&p)?;
                 let mut next = self.config.clone();
                 next.profiles.retain(|p| p.id != id);
                 if next.selected.as_deref() == Some(id) {
@@ -1085,10 +1076,7 @@ impl App {
                 let id = string(a, "id")?.to_owned();
                 let p = self.profile(&id)?;
                 self.require_native_sync_stopped(&id)?;
-                ensure!(
-                    self.cache(&p, CacheRequest::Inspect)?["pending"] == 0,
-                    "请先处理待上传缓存"
-                );
+                self.ensure_profile_cache_resolved(&p)?;
                 self.disconnect_profile(&id)?;
                 providers::sign_out(&p)?;
                 self.config.profiles.retain(|p| p.id != id);

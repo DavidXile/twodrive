@@ -15,6 +15,14 @@ bindings are preserved. See [the architecture and regression record](provider-bo
 Successful automatic proxy fallback displays a yellow warning triangle. Actual
 connection or synchronization failures keep the error icon.
 
+## Personal 0.4.0 desktop fixes (2026-12-26)
+
+- Cancelling a manual transfer before dispatch now records it as cancelled without sending an upload or download. For requests already sent, wait for the engine's result.
+- Each backup mode keeps its own confirmation history. A matching filename and identical contents do not authorize replacing an existing file. If an older manifest lost its original baseline, inspect the destination before choosing a new empty backup location.
+- Before removing or signing out of an account, finish pending writes and resolve saved recovery files. Editing the connection name does not clear pending work or reset the backup strategy.
+- The Linux Google system route consults the desktop portal when proxy variables are absent. Reconnect after a proxy change. Windows keeps its system proxy support. See the [Google guide](google-drive-dev.md).
+- See the [incident log](incidents.md) for reproduction details, synthetic benchmarks and verification limits.
+
 ## User interface
 
 - Click the cloud tray icon to open a compact provider/account status panel.
