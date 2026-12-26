@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'language.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 import 'client.dart';
 import 'workspace.dart';
+import 'workspace_viewport.dart';
 import 'server_window.dart';
 import 'platform_paths.dart';
 import 'app_theme.dart';
@@ -13,9 +15,14 @@ import 'app_theme.dart';
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
+  final server = args.contains('--tdlink-server');
   // Windows creates its taskbar COM interface in this step. Tray transitions
   // must not call setSkipTaskbar before that interface exists.
-  await windowManager.waitUntilReadyToShow();
+  await windowManager.waitUntilReadyToShow(
+    Platform.isWindows && !server
+        ? const WindowOptions(titleBarStyle: TitleBarStyle.hidden)
+        : null,
+  );
   await windowManager.setMinimumSize(const Size(840, 580));
   final home = userHome;
   final data = userData;
@@ -24,7 +31,6 @@ Future<void> main(List<String> args) async {
     return index >= 0 && index + 1 < args.length ? args[index + 1] : fallback;
   }
 
-  final server = args.contains('--tdlink-server');
   await windowManager.setTitle(
     option('--window-title', server ? 'TDLink' : 'TwoDrive'),
   );
@@ -82,6 +88,10 @@ class DavApp extends StatelessWidget {
       title: server ? 'TDLink' : 'TwoDrive',
       debugShowCheckedModeBanner: false,
       theme: appTheme(),
+      builder:
+          desktop && !server && defaultTargetPlatform == TargetPlatform.windows
+          ? (context, child) => WorkspaceViewport(child: child!)
+          : null,
       home: server
           ? ServerWindow(client: client, desktop: desktop)
           : Workspace(client: client, desktop: desktop),

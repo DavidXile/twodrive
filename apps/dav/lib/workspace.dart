@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'language.dart';
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ import 'profile_dialog.dart';
 import 'connection_card.dart';
 import 'mount_card.dart';
 import 'workspace_navigation.dart';
+import 'workspace_title_bar.dart';
 import 'cfapi_page.dart';
 import 'sync_policy_card.dart';
 import 'overview_page.dart';
@@ -78,6 +80,8 @@ class Workspace extends StatefulWidget {
 class _WorkspaceState extends State<Workspace>
     with WindowListener, WidgetsBindingObserver {
   StorageClient get c => widget.client;
+  bool get _usesCustomTitleBar =>
+      widget.desktop && defaultTargetPlatform == TargetPlatform.windows;
   final tray = StatusTray();
   bool panel = false;
   bool nativeTrayVisible = false;
@@ -85,16 +89,21 @@ class _WorkspaceState extends State<Workspace>
   DialogRoute<void>? foregroundPanel;
   bool presenting = false;
   bool _windowHidden = false;
+  bool _windowMaximized = false;
   bool _directoryReadQueued = false;
   int page = WorkspacePage.overview.index;
   _TransferSection? transferSection;
   final fileFilter = TextEditingController();
+  ({List<Json> source, String query, List<Json> matches})? _fileMatches;
   (String?, Object?)? _filterOwner;
   (String?, Object?) get fileOwner => (c.selected, c.profile?['revision']);
   bool _switchingFileTarget = false;
   String _traySignature = '';
   Future<void> _trayWork = Future.value();
   Future<void>? _quitWork;
+  final _promptedAuthorizations = <(String, Object?)>{};
+  bool _authorizationPromptQueued = false;
+  bool _reauthorizing = false;
   @override
   void initState() {
     super.initState();
@@ -113,6 +122,7 @@ class _WorkspaceState extends State<Workspace>
       tray.onActivate = (position) => unawaited(showPanel(position));
       unawaited(initTray());
     }
+    _queueAuthorizationPrompt();
   }
 
   @override
@@ -136,13 +146,56 @@ class _WorkspaceState extends State<Workspace>
     if (_filterOwner != fileOwner) {
       _filterOwner = fileOwner;
       fileFilter.clear();
+      _fileMatches = null;
     }
+    if (!identical(_fileMatches?.source, c.entries)) _fileMatches = null;
     if (mounted) {
       setState(() {});
     }
     if (widget.desktop && trayReady) {
       _trayWork = _trayWork.then((_) => updateTray()).catchError((Object _) {});
     }
+    _queueAuthorizationPrompt();
+  }
+
+  void _queueAuthorizationPrompt() {
+    final pending = c.needsAuthorization;
+    _promptedAuthorizations.removeWhere(
+      (owner) =>
+          !pending.contains(owner.$1) ||
+          !c.profiles.any(
+            (p) => p['id'] == owner.$1 && p['revision'] == owner.$2,
+          ),
+    );
+    if (_authorizationPromptQueued ||
+        _reauthorizing ||
+        c.busy ||
+        c.quitting ||
+        !c.available ||
+        (widget.desktop &&
+            (!dashboardFocused || panel || presenting || _windowHidden))) {
+      return;
+    }
+    final profile = c.profiles.where((p) {
+      final id = p['id'] as String;
+      return pending.contains(id) &&
+          _supportsIcloudRenewal(p) &&
+          !_promptedAuthorizations.contains((id, p['revision']));
+    }).firstOrNull;
+    if (profile == null) return;
+    _authorizationPromptQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _authorizationPromptQueued = false;
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !c.needsAuthorization.contains(profile['id']) ||
+          (widget.desktop &&
+              (!dashboardFocused || panel || presenting || _windowHidden))) {
+        return;
+      }
+      unawaited(_reauthorizeIcloud(profile));
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> updateTray() async {
@@ -191,6 +244,7 @@ class _WorkspaceState extends State<Workspace>
     dashboardFocused = true;
     _windowHidden = false;
     if (!presenting) refreshWorkspace(forceDirectory: true);
+    _queueAuthorizationPrompt();
   }
 
   void hideWorkspace() {
@@ -201,6 +255,12 @@ class _WorkspaceState extends State<Workspace>
 
   @override
   void onWindowMinimize() => hideWorkspace();
+
+  @override
+  void onWindowMaximize() => setState(() => _windowMaximized = true);
+
+  @override
+  void onWindowUnmaximize() => setState(() => _windowMaximized = false);
 
   @override
   void onWindowClose() {
@@ -264,10 +324,15 @@ class _WorkspaceState extends State<Workspace>
       c.setView(visible: false);
       await windowManager.hide();
       setState(() => panel = true);
-      await windowManager.setFullScreen(false);
-      await windowManager.unmaximize();
-      for (var i = 0; i < 20 && await windowManager.isMaximized(); i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+      // The Windows runner converts the hidden window to a popup directly.
+      // SC_RESTORE is asynchronous and may restore a minimized workspace
+      // to maximized just as the popup receives its final bounds.
+      if (!Platform.isWindows) {
+        await windowManager.setFullScreen(false);
+        await windowManager.unmaximize();
+        for (var i = 0; i < 20 && await windowManager.isMaximized(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
       }
       await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
       await windowManager.setSkipTaskbar(true);
@@ -325,7 +390,9 @@ class _WorkspaceState extends State<Workspace>
       await windowManager.setAlwaysOnTop(false);
       await windowManager.setSkipTaskbar(false);
       await tray.panel(false);
-      await windowManager.setTitleBarStyle(TitleBarStyle.normal);
+      await windowManager.setTitleBarStyle(
+        _usesCustomTitleBar ? TitleBarStyle.hidden : TitleBarStyle.normal,
+      );
       await windowManager.setMinimumSize(const Size(840, 580));
       await windowManager.setSize(const Size(1120, 760));
       await windowManager.center();
@@ -358,12 +425,18 @@ class _WorkspaceState extends State<Workspace>
   }
 
   Future<void> signOut() async {
-    await openDashboardFromTray(2);
+    final profile = c.profile;
+    if (profile == null) return;
+    await openDashboardFromTray(WorkspacePage.connections.index);
+    if (mounted) await confirmSignOut(profile);
+  }
+
+  Future<void> confirmSignOut(Json profile) async {
     if (await confirm(
-      tr('退出登录？'),
-      tr('断开此账号并移除客户端中保存的登录信息。服务器文件、备份源和独立的设备配对状态会保留。'),
+      tr('退出登录「{arg0}」？', [profile['name']]),
+      tr('此操作会断开连接并移除保存的登录信息和连接配置。服务器文件、备份源和设备配对状态会保留。'),
     )) {
-      await c.signOut();
+      await c.signOut(profile['id'] as String);
     }
   }
 
@@ -656,12 +729,61 @@ class _WorkspaceState extends State<Workspace>
   }
 
   Widget buildWorkspace() {
+    final theme = Theme.of(context);
+    final linuxWindow = widget.desktop && Platform.isLinux;
+    final pageTitle = Text(
+      WorkspacePage.values[page].label,
+      style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w700),
+    );
+    final versionLabel = c.status['version'] is String
+        ? 'Development · ${c.status['version']}'
+        : tr('文件与同步');
+    final connectedCount = c.connectedProfiles.length;
+    final accountLabel = connectedCount > 0
+        ? tr('● {arg0} 个账号已连接', [connectedCount])
+        : tr('○ 未连接');
+    final quitLabel = c.quitting ? tr('正在退出…') : tr('退出客户端');
+    const navigationStyle = TextStyle(
+      fontSize: 16,
+      fontWeight: FontWeight.w600,
+    );
+    final painter = TextPainter(
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.localeOf(context),
+      maxLines: 1,
+    );
+    double textWidth(String label, TextStyle? style) {
+      painter.text = TextSpan(text: label, style: style);
+      painter.layout();
+      return painter.width;
+    }
+
+    final sidebarWidth = [
+      for (final destination in WorkspacePage.sidebar)
+        textWidth(
+              destination.label,
+              theme.textTheme.bodyLarge?.merge(navigationStyle),
+            ) +
+            66,
+      textWidth(versionLabel, theme.textTheme.bodyMedium) + 24,
+      textWidth(accountLabel, theme.textTheme.bodyMedium) + 40,
+      if (widget.desktop) textWidth(quitLabel, theme.textTheme.labelLarge) + 60,
+    ].reduce(math.max).ceilToDouble();
+    painter.dispose();
+    final railWidth = (sidebarWidth + 2)
+        .clamp(184, math.max(184, MediaQuery.sizeOf(context).width * .38))
+        .toDouble();
+
     return Scaffold(
+      appBar: _usesCustomTitleBar
+          ? WorkspaceTitleBar(sidebarWidth: railWidth)
+          : null,
       body: Row(
         children: [
           Container(
-            width: 184,
-            color: const Color(0xffe1e5f1),
+            width: railWidth,
+            color: railColor,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -696,13 +818,17 @@ class _WorkspaceState extends State<Workspace>
                         ),
                       ),
                       Padding(
-                        padding: EdgeInsets.only(bottom: 12, top: 3),
-                        child: Text(
-                          c.status['version'] is String
-                              ? 'Development · ${c.status['version']}'
-                              : tr('文件与同步'),
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: Colors.blueGrey),
+                        padding: const EdgeInsets.fromLTRB(12, 3, 12, 12),
+                        child: Tooltip(
+                          message: versionLabel,
+                          excludeFromSemantics: true,
+                          child: Text(
+                            versionLabel,
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.blueGrey),
+                          ),
                         ),
                       ),
                       for (final destination in WorkspacePage.sidebar)
@@ -729,13 +855,18 @@ class _WorkspaceState extends State<Workspace>
                               borderRadius: BorderRadius.circular(12),
                             ),
                             leading: Icon(destination.icon),
-                            title: Text(
-                              destination.label,
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: page == destination.index
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
+                            title: Tooltip(
+                              message: destination.label,
+                              excludeFromSemantics: true,
+                              child: Text(
+                                destination.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: page == destination.index
+                                    ? navigationStyle
+                                    : navigationStyle.copyWith(
+                                        fontWeight: FontWeight.w400,
+                                      ),
                               ),
                             ),
                             onTap: () => navigateTo(destination.index),
@@ -746,12 +877,16 @@ class _WorkspaceState extends State<Workspace>
                 ),
                 Padding(
                   padding: const EdgeInsets.all(20),
-                  child: Text(
-                    c.connectedProfiles.isNotEmpty
-                        ? tr('● {arg0} 个账号已连接', [c.connectedProfiles.length])
-                        : tr('○ 未连接'),
-                    style: TextStyle(
-                      color: c.connected ? Colors.teal : Colors.blueGrey,
+                  child: Tooltip(
+                    message: accountLabel,
+                    excludeFromSemantics: true,
+                    child: Text(
+                      accountLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c.connected ? Colors.teal : Colors.blueGrey,
+                      ),
                     ),
                   ),
                 ),
@@ -759,7 +894,11 @@ class _WorkspaceState extends State<Workspace>
                   TextButton.icon(
                     onPressed: c.quitting ? null : quit,
                     icon: const Icon(Icons.power_settings_new, size: 18),
-                    label: Text(c.quitting ? tr('正在退出…') : tr('退出客户端')),
+                    label: Text(
+                      quitLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 const SizedBox(height: 18),
               ],
@@ -773,14 +912,11 @@ class _WorkspaceState extends State<Workspace>
                 children: [
                   Row(
                     children: [
-                      Text(
-                        WorkspacePage.values[page].label,
-                        style: const TextStyle(
-                          fontSize: 28,
-                          fontWeight: FontWeight.w700,
-                        ),
+                      Expanded(
+                        child: linuxWindow
+                            ? DragToMoveArea(child: pageTitle)
+                            : pageTitle,
                       ),
-                      const Spacer(),
                       if (page != WorkspacePage.files.index)
                         IconButton(
                           tooltip: tr('刷新状态'),
@@ -801,12 +937,32 @@ class _WorkspaceState extends State<Workspace>
                           icon: Icon(c.connected ? Icons.link_off : Icons.link),
                           label: Text(c.connected ? tr('断开') : tr('连接')),
                         ),
+                      if (linuxWindow) ...[
+                        IconButton(
+                          tooltip: tr('最小化'),
+                          onPressed: windowManager.minimize,
+                          icon: const Icon(Icons.remove, size: 18),
+                        ),
+                        IconButton(
+                          tooltip: tr(_windowMaximized ? '还原窗口' : '最大化'),
+                          onPressed: _windowMaximized
+                              ? windowManager.unmaximize
+                              : windowManager.maximize,
+                          icon: Icon(
+                            _windowMaximized
+                                ? Icons.filter_none
+                                : Icons.crop_square,
+                            size: 18,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: tr('关闭窗口'),
+                          onPressed: windowManager.close,
+                          icon: const Icon(Icons.close, size: 18),
+                        ),
+                      ],
                     ],
                   ),
-                  if (page == WorkspacePage.files.index && c.connected)
-                    Text(
-                      '${c.profile?['name'] ?? c.providerLabel} · ${c.account}',
-                    ),
                   const SizedBox(height: 12),
                   if (c.error != null)
                     Container(
@@ -900,27 +1056,6 @@ class _WorkspaceState extends State<Workspace>
                         child: Text(tr('查看更新')),
                       ),
                     ),
-                  const SizedBox(height: 10),
-                  if (c.mounts.isNotEmpty)
-                    ConstrainedBox(
-                      key: const ValueKey('mounted-folders'),
-                      constraints: const BoxConstraints(maxHeight: 100),
-                      child: SingleChildScrollView(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            for (final mount in c.mounts)
-                              Text(
-                                '${mount['name']} · ${mount['path']}${mount['failed'] == true ? tr(' · 需要处理') : ''}',
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  color: Colors.blueGrey,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
                 ],
               ),
             ),
@@ -968,17 +1103,14 @@ class _WorkspaceState extends State<Workspace>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Surface(
-          padding: const EdgeInsets.all(16),
-          child: CloudTargetPicker(
-            fieldKey: const ValueKey('files-target'),
-            label: tr('查看网盘'),
-            client: c,
-            onSelect:
-                c.available && !c.busy && !c.quitting && !_switchingFileTarget
-                ? (profile) => unawaited(selectFileTarget(profile))
-                : null,
-          ),
+        CloudTargetPicker(
+          fieldKey: const ValueKey('files-target'),
+          label: tr('查看网盘'),
+          client: c,
+          onSelect:
+              c.available && !c.busy && !c.quitting && !_switchingFileTarget
+              ? (profile) => unawaited(selectFileTarget(profile))
+              : null,
         ),
         const SizedBox(height: 16),
         Expanded(
@@ -990,10 +1122,10 @@ class _WorkspaceState extends State<Workspace>
                 ? fileDirectory()
                 : empty(
                     Icons.cloud_outlined,
-                    '连接你的文件',
+                    tr('连接你的文件'),
                     c.profiles.isEmpty
-                        ? '前往连接页选择存储提供者，再添加账号或设备。'
-                        : '选择上方的网盘，或前往连接页添加新账号。',
+                        ? tr('前往连接页选择存储提供者，再添加账号或设备。')
+                        : tr('选择上方的网盘，或前往连接页添加新账号。'),
                     OutlinedButton(
                       onPressed: () =>
                           navigateTo(WorkspacePage.connections.index),
@@ -1022,67 +1154,103 @@ class _WorkspaceState extends State<Workspace>
     }
   }
 
+  List<Json> _filteredEntries() {
+    final source = c.entries;
+    final query = fileFilter.text.toLowerCase();
+    if (query.isEmpty) {
+      _fileMatches = null;
+      return source;
+    }
+    // StorageClient replaces the listing on refresh. Keep just the most
+    // recent search for this snapshot, never the contents of old directories.
+    final previous = _fileMatches;
+    var candidates = source;
+    if (previous != null && identical(previous.source, source)) {
+      if (query == previous.query) return previous.matches;
+      if (query.startsWith(previous.query)) candidates = previous.matches;
+    }
+    final matches = candidates
+        .where((e) => (e['name'] as String).toLowerCase().contains(query))
+        .toList(growable: false);
+    _fileMatches = (source: source, query: query, matches: matches);
+    return matches;
+  }
+
   Widget fileDirectory() {
-    final entries = c.entries
-        .where(
-          (e) => (e['name'] as String).toLowerCase().contains(
-            fileFilter.text.toLowerCase(),
-          ),
-        )
-        .toList();
+    final entries = _filteredEntries();
     final canActOnFiles = !c.busy && c.directoryReady;
     final directoryError = c.directoryError;
+    final navigation = Row(
+      children: [
+        IconButton(
+          tooltip: tr('上一级'),
+          onPressed: c.busy || c.path == '/'
+              ? null
+              : () => c.browse(parentPath(c.path)),
+          icon: const Icon(Icons.arrow_upward),
+        ),
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: SelectableText(c.path, maxLines: 2),
+          ),
+        ),
+      ],
+    );
+    final actions = <Widget>[
+      IconButton(
+        tooltip: tr('刷新'),
+        onPressed: c.busy || c.directoryLoading ? null : () => c.browse(c.path),
+        icon: const Icon(Icons.refresh),
+      ),
+      if (c.canMkdir)
+        IconButton(
+          tooltip: tr('新建文件夹'),
+          onPressed: !canActOnFiles
+              ? null
+              : () async {
+                  final identity = c.target;
+                  final directory = c.path;
+                  final name = await nameDialog('新建文件夹');
+                  if (name != null) {
+                    await c.mutate('mkdir', {
+                      'path': childPath(directory, name),
+                      ...identity,
+                    });
+                  }
+                },
+          icon: const Icon(Icons.create_new_folder_outlined),
+        ),
+      if (c.canUpload)
+        FilledButton.icon(
+          onPressed: canActOnFiles ? upload : null,
+          icon: const Icon(Icons.upload_outlined),
+          label: Text(tr('上传')),
+        ),
+    ];
     return Column(
       children: [
-        Row(
-          children: [
-            IconButton(
-              tooltip: tr('上一级'),
-              onPressed: c.busy || c.path == '/'
-                  ? null
-                  : () => c.browse(parentPath(c.path)),
-              icon: const Icon(Icons.arrow_upward),
-            ),
-            Expanded(child: SelectableText(c.path, maxLines: 2)),
-            IconButton(
-              tooltip: tr('刷新'),
-              onPressed: c.busy || c.directoryLoading
-                  ? null
-                  : () => c.browse(c.path),
-              icon: const Icon(Icons.refresh),
-            ),
-            if (c.canMkdir || c.canUpload) ...[
-              if (c.canMkdir)
-                IconButton(
-                  tooltip: tr('新建文件夹'),
-                  onPressed: !canActOnFiles
-                      ? null
-                      : () async {
-                          final identity = c.target;
-                          final directory = c.path;
-                          final name = await nameDialog('新建文件夹');
-                          if (name != null) {
-                            await c.mutate('mkdir', {
-                              'path': childPath(directory, name),
-                              ...identity,
-                            });
-                          }
-                        },
-                  icon: const Icon(Icons.create_new_folder_outlined),
+        LayoutBuilder(
+          builder: (context, box) => fitsScaledWidth(context, box.maxWidth, 280)
+              ? Row(
+                  children: [
+                    Expanded(child: navigation),
+                    ...actions,
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    navigation,
+                    Wrap(alignment: WrapAlignment.end, children: actions),
+                  ],
                 ),
-              if (c.canUpload)
-                FilledButton.icon(
-                  onPressed: canActOnFiles ? upload : null,
-                  icon: const Icon(Icons.upload_outlined),
-                  label: Text(tr('上传')),
-                ),
-            ],
-          ],
         ),
         const SizedBox(height: 12),
         TextField(
           controller: fileFilter,
           decoration: InputDecoration(
+            fillColor: Colors.white,
             prefixIcon: Icon(Icons.search),
             hintText: tr('筛选当前目录'),
           ),
@@ -1092,7 +1260,7 @@ class _WorkspaceState extends State<Workspace>
         Expanded(
           child: !c.directoryLoaded
               ? directoryError != null
-                    ? empty(Icons.error_outline, '无法读取目录', directoryError)
+                    ? empty(Icons.error_outline, tr('无法读取目录'), directoryError)
                     : Center(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
@@ -1108,8 +1276,8 @@ class _WorkspaceState extends State<Workspace>
               : entries.isEmpty
               ? empty(
                   Icons.folder_open,
-                  c.entries.isEmpty ? '当前目录为空' : '没有匹配的文件',
-                  c.entries.isNotEmpty ? '请调整筛选条件。' : '',
+                  c.entries.isEmpty ? tr('当前目录为空') : tr('没有匹配的文件'),
+                  c.entries.isNotEmpty ? tr('请调整筛选条件。') : '',
                 )
               : ListView.separated(
                   key: ValueKey((fileOwner, c.path)),
@@ -1140,10 +1308,10 @@ class _WorkspaceState extends State<Workspace>
                       ),
                       subtitle: Text(
                         directory
-                            ? '文件夹'
+                            ? tr('文件夹')
                             : size is int
                             ? bytes(size)
-                            : '文件',
+                            : tr('文件'),
                       ),
                       onTap: c.busy
                           ? null
@@ -1192,10 +1360,10 @@ class _WorkspaceState extends State<Workspace>
             alignment: Alignment.centerLeft,
             child: Text(
               directoryError != null
-                  ? '刷新失败，正在显示上次读取的目录。$directoryError'
+                  ? tr('刷新失败，正在显示上次读取的目录。{arg0}', [directoryError])
                   : c.directoryLoading
-                  ? '${entries.length} 项 · 正在刷新'
-                  : '${entries.length} 项',
+                  ? tr('{arg0} 项 · 正在刷新', [entries.length])
+                  : tr('{arg0} 项', [entries.length]),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: Colors.blueGrey),
@@ -1237,19 +1405,38 @@ class _WorkspaceState extends State<Workspace>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: sections.length * 132),
-          child: SegmentedButton<_TransferSection>(
-            segments: [
-              for (final section in sections)
-                ButtonSegment(value: section, label: Text(section.label)),
-            ],
-            showSelectedIcon: false,
-            selected: {selected},
-            onSelectionChanged: (selection) => setState(() {
-              transferSection = selection.single;
-            }),
-          ),
+        LayoutBuilder(
+          builder: (context, box) {
+            if (fitsScaledWidth(context, box.maxWidth, sections.length * 132)) {
+              return SegmentedButton<_TransferSection>(
+                segments: [
+                  for (final section in sections)
+                    ButtonSegment(
+                      value: section,
+                      label: Text(tr(section.label)),
+                    ),
+                ],
+                showSelectedIcon: false,
+                selected: {selected},
+                onSelectionChanged: (selection) =>
+                    setState(() => transferSection = selection.single),
+              );
+            }
+            return Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final section in sections)
+                  ChoiceChip(
+                    label: Text(tr(section.label)),
+                    selected: section == selected,
+                    showCheckmark: false,
+                    onSelected: (_) =>
+                        setState(() => transferSection = section),
+                  ),
+              ],
+            );
+          },
         ),
         const SizedBox(height: 14),
         if (c.transferHistoryError case final String message
@@ -1264,7 +1451,7 @@ class _WorkspaceState extends State<Workspace>
           ),
         Expanded(
           child: rows.isEmpty
-              ? empty(Icons.swap_vert, '暂无${selected.label}记录', '')
+              ? empty(Icons.swap_vert, tr('暂无${selected.label}记录'), '')
               : transferList(selected, rows),
         ),
       ],
@@ -1366,7 +1553,8 @@ class _WorkspaceState extends State<Workspace>
                 icon: const Icon(Icons.close, size: 18),
               ),
             if (task != null &&
-                task.phase == TransferPhase.failed &&
+                (task.phase == TransferPhase.failed ||
+                    task.phase == TransferPhase.cancelled) &&
                 !task.view)
               IconButton(
                 tooltip: '重试传输',
@@ -1534,30 +1722,9 @@ class _WorkspaceState extends State<Workspace>
 
   Widget connectionsPage() => LayoutBuilder(
     builder: (context, box) {
-      final columns = box.maxWidth >= 900 ? 2 : 1;
+      final columns = fitsScaledWidth(context, box.maxWidth, 900) ? 2 : 1;
       return ListView(
         children: [
-          if (c.connected)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton.icon(
-                  onPressed: c.busy
-                      ? null
-                      : () async {
-                          if (await confirm(
-                            tr('退出登录？'),
-                            tr('断开此账号并移除客户端中保存的登录信息。服务器文件、备份源和独立的设备配对状态会保留。'),
-                          )) {
-                            await c.signOut();
-                          }
-                        },
-                  icon: const Icon(Icons.logout),
-                  label: Text(tr('退出登录')),
-                ),
-              ),
-            ),
           Align(
             alignment: Alignment.centerLeft,
             child: FilledButton.icon(
@@ -1637,12 +1804,22 @@ class _WorkspaceState extends State<Workspace>
                     onDisconnect: c.busy || !c.available
                         ? null
                         : () => unawaited(c.disconnect(p['id'] as String)),
+                    onSignOut: c.busy || !c.available
+                        ? null
+                        : () => confirmSignOut(p),
                     onEdit:
                         c.busy ||
                             !c.available ||
                             c.isProfileConnected(p['id'] as String)
                         ? null
                         : () => editProfile(p),
+                    onReauthorize:
+                        c.busy ||
+                            !c.available ||
+                            c.isProfileConnected(p['id'] as String) ||
+                            !_supportsIcloudRenewal(p)
+                        ? null
+                        : () => unawaited(_reauthorizeIcloud(p)),
                     onDelete:
                         c.busy ||
                             !c.available ||
@@ -1694,19 +1871,19 @@ class _WorkspaceState extends State<Workspace>
               ),
             ),
           ),
-        ListTile(
-          title: Text(tr('语言')),
-          trailing: DropdownButton<String>(
-            value: c.preferences.language,
-            items: const [
-              DropdownMenuItem(value: 'zh', child: Text('简体中文')),
-              DropdownMenuItem(value: 'en', child: Text('English')),
-            ],
-            onChanged: (value) {
-              if (value != null) c.setLanguage(value);
-            },
-          ),
+        WorkspaceSelect<String>(
+          fieldKey: const ValueKey('workspace-language'),
+          label: tr('语言'),
+          value: c.preferences.language,
+          items: const [
+            DropdownMenuItem(value: 'zh', child: Text('简体中文')),
+            DropdownMenuItem(value: 'en', child: Text('English')),
+          ],
+          onChanged: (value) {
+            if (value != null) c.setLanguage(value);
+          },
         ),
+        const SizedBox(height: 14),
         if (c.status['sync_policy'] is Map) SyncPolicyCard(client: c),
         Card(
           color: Colors.white,
@@ -1855,19 +2032,66 @@ class _WorkspaceState extends State<Workspace>
   }
 
   Future<void> connectProfile(Json profile) async {
-    final provider = c.providers
-        .where((p) => p['id'] == profile['kind'])
-        .firstOrNull;
-    final action = provider?['login_action'];
-    if (!c.isProfileConnected(profile['id'] as String) &&
+    final id = profile['id'] as String;
+    final action = _loginAction(profile);
+    if (c.needsAuthorization.contains(id) && _supportsIcloudRenewal(profile)) {
+      await _reauthorizeIcloud(profile);
+    } else if (!c.isProfileConnected(id) &&
         profile['login_required'] == true &&
-        action is String) {
+        action != null) {
       await editProfile(profile, action, true);
     } else {
-      await c.connect(profile['id'] as String);
+      await c.connect(id);
     }
-    if (mounted && c.connected && c.status['profile'] == profile['id']) {
+    if (mounted && c.connected && c.status['profile'] == id) {
       navigateTo(WorkspacePage.files.index);
+    }
+  }
+
+  String? _loginAction(Json profile) =>
+      c.providers
+              .where((p) => p['id'] == profile['kind'])
+              .firstOrNull?['login_action']
+          as String?;
+
+  bool _supportsIcloudRenewal(Json profile) =>
+      profile['kind'] == 'icloud' &&
+      (profile['startup_ready'] == true ||
+          c.needsAuthorization.contains(profile['id'])) &&
+      _loginAction(profile) != null;
+
+  Future<void> _reauthorizeIcloud(Json profile) async {
+    final id = profile['id'] as String;
+    final revision = profile['revision'];
+    bool isCurrent() =>
+        c.profiles.any((p) => p['id'] == id && p['revision'] == revision);
+    if (_reauthorizing ||
+        c.busy ||
+        c.quitting ||
+        !c.available ||
+        !isCurrent() ||
+        c.isProfileConnected(id)) {
+      return;
+    }
+    _reauthorizing = true;
+    _promptedAuthorizations.add((id, revision));
+    try {
+      final result = await showDialog<Json>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => ProfileDialog(
+          original: profile,
+          providers: c.providers,
+          client: c,
+          reauthorize: true,
+        ),
+      );
+      if (mounted && result?['authenticated'] == true && isCurrent()) {
+        await c.connect(id);
+      }
+    } finally {
+      _reauthorizing = false;
+      if (mounted) _queueAuthorizationPrompt();
     }
   }
 

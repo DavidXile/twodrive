@@ -12,6 +12,7 @@ use twodrive_core::{
 use crate::activity::ActivityGuard;
 use crate::cache_io::has_existing_cache;
 use crate::conflicts::{preserve_conflict_copy, record_upload_etag, record_upload_remote_id};
+use crate::create_upload::{CreateClaim, NameCollision, UploadReceipt, overwrite_snapshot};
 use crate::locks::item_sync_lock;
 use crate::upload_queue::{UploadCommand, UploadQueue};
 
@@ -128,6 +129,7 @@ pub fn recover_dirty_record<B: CloudBackend>(
         };
     }
 
+    let mut occupied = None;
     // A backup-style save moves the old local record before its cloud move
     // finishes. Uploading by path now would reuse that old cloud identity;
     // deleting the backup would subsequently delete the newly saved file.
@@ -149,6 +151,8 @@ pub fn recover_dirty_record<B: CloudBackend>(
                 return Ok(false);
             };
             record = adopted;
+        } else {
+            occupied = Some(remote);
         }
     }
 
@@ -162,41 +166,71 @@ pub fn recover_dirty_record<B: CloudBackend>(
         &record.metadata.name,
         Some(record.metadata.size),
     );
-    let uploaded_result = backend.upload_file_with_version(
-        &record.metadata.path,
-        &cache_path,
-        record_upload_remote_id(&record),
-        record_upload_etag(&record).as_deref(),
-        &mut |done, total| {
-            activity.set_progress(done, Some(total));
-            on_progress(done, total)
-        },
-    );
+    let mut send = |source: &Path| {
+        backend.upload_file_with_version(
+            &record.metadata.path,
+            source,
+            record_upload_remote_id(&record),
+            record_upload_etag(&record).as_deref(),
+            &mut |done, total| {
+                activity.set_progress(done, Some(total));
+                on_progress(done, total)
+            },
+        )
+    };
+    let uploaded_result = if record.cloud_remote_id.is_none() {
+        CreateClaim {
+            db,
+            local_id: &record.metadata.remote_id,
+            path: &record.metadata.path,
+            cache: &cache_path,
+            deleting: false,
+        }
+        .upload(backend, &cache_guard, occupied, send)
+    } else {
+        let snapshot = match overwrite_snapshot(db, &record, &cache_path, &cache_guard) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                // Local staging failures must never be classified as remote
+                // conflicts or trigger a retry using the live cache.
+                db.retire_failed_known_upload_claim(&record)?;
+                if crate::create_upload::overwrite_still_claimed(db, &record)? {
+                    db.finish_failed_upload(&record, FileState::Dirty)?;
+                }
+                eprintln!("twodrive: overwrite snapshot deferred: {err:#}");
+                return Ok(false);
+            }
+        };
+        send(&snapshot).map(UploadReceipt::Provider)
+    };
     drop(activity);
     match uploaded_result {
-        Ok(uploaded) => {
+        Ok(receipt) => {
+            let (uploaded, confirmed) = receipt.into_parts();
             let _commit_guard = upload_commit_lock()
                 .lock()
                 .map_err(|_| anyhow::anyhow!("upload commit lock is poisoned"))?;
-            if db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+            if confirmed && db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
                 return Ok(true);
             }
-            let committed = match db.commit_uploaded(
-                &record.metadata.remote_id,
-                &record.metadata.path,
-                &uploaded,
-                &cache_path,
-            ) {
+            let committed = match db.commit_claimed_upload(&record, &uploaded, &cache_path) {
                 Ok(committed) => committed,
                 Err(err) => {
-                    if !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+                    // Only a detached create can have left an orphan. A new
+                    // snapshot ID after an overwrite is not a deletion intent.
+                    if confirmed
+                        && !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)?
+                        && record.cloud_remote_id.is_none()
+                        && uploaded.path == record.metadata.path
+                        && db.get_by_remote_id(&record.metadata.remote_id)?.is_none()
+                    {
                         db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
                     }
                     return Err(err);
                 }
             };
             if committed.cloud_remote_id.as_deref() != Some(uploaded.remote_id.as_str()) {
-                db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
+                return Ok(false);
             }
             drop(cache_guard);
             if let Err(err) = db.finish_pending_releases() {
@@ -221,7 +255,7 @@ pub fn recover_dirty_record<B: CloudBackend>(
                 } else {
                     false
                 };
-            if backend.is_conflict_error(&err) || missing_target {
+            if err.is::<NameCollision>() || backend.is_conflict_error(&err) || missing_target {
                 if !db.mark_upload_conflict(&record)? {
                     return Ok(false);
                 }
@@ -272,7 +306,10 @@ pub fn recover_pending_deletes<B: CloudBackend>(
     let pending = db.pending_deletes()?;
     let mut recovered = 0;
     for delete in pending {
-        match recover_pending_delete_id(db, backend, &delete.remote_id) {
+        if !delete.retry_due(twodrive_core::now_unix()) {
+            continue;
+        }
+        match recover_queued_delete(db, backend, &delete) {
             Ok(true) => recovered += 1,
             Ok(false) => {}
             Err(err) => {
@@ -291,26 +328,40 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
     backend: &B,
     delete_id: &str,
 ) -> anyhow::Result<bool> {
-    let Some(delete) = db
-        .pending_deletes()?
-        .into_iter()
-        .find(|delete| delete.remote_id == delete_id)
-    else {
+    let Some(queued) = db.pending_delete_by_id(delete_id)? else {
         return Ok(false);
     };
-    let lock = item_sync_lock(delete.local_id.as_deref().unwrap_or(delete_id));
+    recover_queued_delete(db, backend, &queued)
+}
+
+pub(crate) fn recover_queued_delete<B: CloudBackend>(
+    db: &Database,
+    backend: &B,
+    queued: &twodrive_core::PendingDelete,
+) -> anyhow::Result<bool> {
+    let delete_id = queued.remote_id.as_str();
+    let lock = item_sync_lock(queued.local_id.as_deref().unwrap_or(delete_id));
     let _guard = lock
         .lock()
         .map_err(|_| anyhow::anyhow!("item sync lock is poisoned"))?;
-    // An upload may have acknowledged or another worker may have drained this
-    // entry while we waited. Its result is authoritative, not the first snapshot.
-    let Some(mut delete) = db
-        .pending_deletes()?
-        .into_iter()
-        .find(|delete| delete.remote_id == delete_id)
-    else {
+    // The enumerated row selects a lock, never the action. A concurrent upload
+    // can have supplied a receipt, or another worker drained or replaced it.
+    let Some(mut delete) = db.pending_delete_by_id(delete_id)? else {
         return Ok(false);
     };
+    let acknowledged = queued.cloud_remote_id.is_none()
+        && queued.upload_path.is_some()
+        && delete.upload_path.is_none()
+        && delete.uploaded_path.is_some();
+    if queued.local_id != delete.local_id
+        || queued.path != delete.path
+        || queued.queued_unix != delete.queued_unix
+        || queued.cache_path != delete.cache_path
+        || queued.upload_cache_path != delete.upload_cache_path
+        || (!acknowledged && queued.cloud_remote_id != delete.cloud_remote_id)
+    {
+        return Ok(false);
+    }
     if !delete.retry_due(twodrive_core::now_unix()) {
         return Ok(false);
     }
@@ -327,6 +378,27 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
         return Ok(false);
     }
     let result = (|| -> anyhow::Result<bool> {
+        // Older clients queued a revision as an orphan while a newer edit
+        // still held the preceding snapshot. Resolve that binding by object
+        // identity. Unavailable or ambiguous metadata cannot authorize a
+        // delete, nor can a lookup alone advance the edit's version baseline.
+        if delete.local_id.is_none()
+            && backend.uses_directory_metadata()
+            && let Some(id) = delete.cloud_remote_id.as_deref()
+            && let Some(bound) = db
+                .get_by_path(&delete.path)?
+                .and_then(|owner| owner.cloud_remote_id)
+        {
+            let live = backend.get_metadata(&bound)?;
+            anyhow::ensure!(
+                live.is_some_and(|entry| {
+                    !entry.is_dir && entry.path == delete.path && entry.remote_id == id
+                }),
+                "cannot verify ownership of a pending snapshot cleanup"
+            );
+            db.remove_pending_delete(&delete.remote_id)?;
+            return Ok(true);
+        }
         // File locks also protect a transfer/handle owned by another process. Claim
         // all retained cache files before remote deletion or unknown-upload replay.
         let mut cache_guards = Vec::new();
@@ -353,22 +425,26 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
         if let Some(upload_path) = &delete.upload_path
             && delete.upload_target_id.is_none()
         {
-            // After a lost acknowledgement/restart an unbound upload may already
-            // exist remotely. Finish/resume that claimed generation to obtain its ID.
+            // A lost acknowledgement is ambiguous even if a lookup returns the
+            // expected bytes. Only a confirmed create can settle this deletion.
             // Same-path uploads stay blocked until this tombstone is retired.
             let source = delete.upload_cache_path.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no retained cache")
             })?;
-            let uploaded = backend.upload_file_with_version(
-                upload_path,
-                source,
-                None,
-                None,
-                &mut |_, _| Ok(()),
-            )?;
             let local_id = delete.local_id.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no local identity")
             })?;
+            let receipt = CreateClaim {
+                db,
+                local_id,
+                path: upload_path,
+                cache: source,
+                deleting: true,
+            }
+            .upload_cache(backend, &mut |_, _| Ok(()))?;
+            let UploadReceipt::Provider(uploaded) = receipt else {
+                anyhow::bail!("cannot delete a reconciled cloud item");
+            };
             db.complete_deleted_upload(local_id, &uploaded)?;
             delete = db
                 .pending_delete_for_local_id(local_id)?
@@ -468,6 +544,24 @@ pub(crate) fn recover_pending_metadata_record<B: CloudBackend>(
                 .cloud_remote_id
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("move has no cloud identity"))?;
+            // Older clients queued a move back onto the same dirty file
+            // after a crash. Never use a different object or a later version
+            // at that path as the baseline for uploading our local bytes.
+            if !record.metadata.is_dir
+                && record.state == FileState::Dirty
+                && backend.uses_directory_metadata()
+                && let Some(target) = backend.get_metadata_by_path(&operation.path)?
+            {
+                anyhow::ensure!(
+                    !target.is_dir
+                        && target.path == operation.path
+                        && target.remote_id == cloud_remote_id
+                        && !target.etag.is_empty()
+                        && target.etag == record.metadata.etag,
+                    "pending move destination has a different identity or version"
+                );
+                return db.retire_verified_file_move(&record);
+            }
             backend.rename(cloud_remote_id, &operation.path)?
         }
     };
@@ -478,7 +572,23 @@ pub(crate) fn recover_interrupted_writes(db: &Database) -> anyhow::Result<()> {
     // Only at startup: there are no live writers. Keep every cached byte.
     db.retire_interrupted_known_upload_claims()?;
     for record in db.all_records()? {
+        // Exclusion changes must not promote an explicitly failed save.
         if record.metadata.is_dir {
+            continue;
+        }
+        if matches!(
+            record.state,
+            FileState::Writing
+                | FileState::LocalOnly
+                | FileState::Dirty
+                | FileState::Uploading
+                | FileState::Incomplete
+        ) && let Some(cache) = &record.cache_path
+            && db.recover_write_failure(&record.metadata.remote_id, cache)?
+        {
+            continue;
+        }
+        if record.state == FileState::Incomplete {
             continue;
         }
         let excluded = db.excludes_file_name(&record.metadata.name);
@@ -496,7 +606,10 @@ pub(crate) fn recover_interrupted_writes(db: &Database) -> anyhow::Result<()> {
         {
             db.mark_state(&record.metadata.remote_id, FileState::Dirty)?;
             db.mark_dirty_with_size(&record.metadata.remote_id, metadata.len())?;
-            if record.cloud_remote_id.is_some() {
+            // An interrupted in-place write has not renamed anything. A
+            // real rename already has a durable job. Only a formerly excluded
+            // file can have a deferred path change with no corresponding job.
+            if record.state == FileState::LocalOnly && record.cloud_remote_id.is_some() {
                 db.move_subtree_and_queue(&record.metadata.remote_id, &record.metadata.path)?;
             }
         }

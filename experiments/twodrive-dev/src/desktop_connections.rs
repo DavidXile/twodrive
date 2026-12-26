@@ -148,6 +148,12 @@ impl App {
     }
 
     pub(super) fn account_states(&mut self) -> anyhow::Result<Vec<Value>> {
+        self.displayed_caches.retain(|id, (revision, _)| {
+            self.config
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && p.revision == *revision)
+        });
         let mut states = Vec::new();
         for p in self.config.profiles.clone() {
             let (connected, mounted, mount_failed, backup_failed, gateway_failed, fallback) =
@@ -216,11 +222,27 @@ impl App {
                     .and_then(|saved| saved.backend.as_ref())
             }
             .is_some_and(|backend| backend.manual_upload_supported());
+            let cache = match self.cache(&p, CacheRequest::Status) {
+                Ok(cache) => {
+                    self.displayed_caches
+                        .insert(p.id.clone(), (p.revision.clone(), cache.clone()));
+                    cache
+                }
+                Err(_) => {
+                    let mut cache = self
+                        .displayed_caches
+                        .get(&p.id)
+                        .map(|(_, cache)| cache.clone())
+                        .unwrap_or_else(|| json!({}));
+                    cache["status_error"] = json!(true);
+                    cache
+                }
+            };
             states.push(json!({"profile":p.id,"revision":p.revision,"name":p.name,
                 "account_name":self.account_name(&p),"connected":connected,"mounted":mounted,
                 "mount_path":p.mount_path,"mount_readonly":!writable,"writable":writable,"mount_failed":mount_failed,"backup_failed":backup_failed,
                 "gateway_failed":gateway_failed,"route_fallback":fallback,
-                "cache":self.cache(&p,false)?,"backup":backup::report(&self.state,&p)?,"mount_activity":activity}));
+                "cache":cache,"backup":backup::report(&self.state,&p)?,"mount_activity":activity}));
         }
         Ok(states)
     }
@@ -397,7 +419,7 @@ impl App {
             };
             if mounted && providers::editable(&self.profile(id)?) {
                 ensure!(
-                    self.cache(&self.profile(id)?, false)?["pending"] == 0,
+                    self.cache(&self.profile(id)?, CacheRequest::Inspect)?["pending"] == 0,
                     "挂载仍有未上传或冲突的数据，请先完成同步；缓存已保留"
                 );
             }
@@ -726,6 +748,7 @@ mod tests {
             native_runtime: cfapi_runtime::Runtime::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
         };
         app.park_active();
         app.connected = Some(b);
@@ -735,6 +758,52 @@ mod tests {
     }
     fn args(id: &str, revision: &str) -> Value {
         json!({"profile":id,"revision":revision,"path":"/same.txt"})
+    }
+    #[test]
+    fn status_reuses_only_the_current_poll_for_active_and_parked_accounts() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        for (id, generation) in [("b", 1), ("b", 2), ("a", 3)] {
+            let profile = app.profile(id)?;
+            app.state.save(
+                &format!("session-{id}.json"),
+                &json!({"kind":profile.kind,"revision":profile.revision,
+                        "account_name":format!("user-{generation}")}),
+            )?;
+            State::new(app.state.dir.join(format!("backup-{id}")))?.save(
+                "report.json",
+                &json!({"generation":generation, "active":[], "recent":[]}),
+            )?;
+            State::new(app.mount_state(&profile))?.save(
+                "activity.json",
+                &json!({"generation":generation, "active":[]}),
+            )?;
+            let status = if id == "a" {
+                app.select_profile(&json!({"id":id,"revision":profile.revision}))?["status"].clone()
+            } else {
+                app.status()?
+            };
+            assert_eq!(status["account_name"], format!("user-{generation}"));
+            assert_eq!(status["mount_activity"]["generation"], generation);
+            assert_eq!(status["backup"]["generation"], generation);
+            let accounts = status["accounts"].as_array().unwrap();
+            let connections = status["connections"].as_array().unwrap();
+            assert_eq!(connections.len(), 2);
+            for account in accounts {
+                let connection = connections
+                    .iter()
+                    .find(|c| c["id"] == account["profile"])
+                    .unwrap();
+                assert_eq!(connection["account_name"], account["account_name"]);
+                assert_eq!(connection["revision"], account["revision"]);
+                if account["profile"] == id {
+                    for key in ["cache", "mount_activity", "backup", "account_name"] {
+                        assert_eq!(status[key], account[key]);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     #[test]
     fn parked_account_failure_and_activity_are_visible_without_selecting_it() {
@@ -813,6 +882,34 @@ mod tests {
                 .contains("写入恢复")
         );
     }
+    #[test]
+    fn selecting_retained_account_keeps_last_cache_when_another_database_is_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = fixture(root.path());
+        let profile = app.profile("b").unwrap();
+        let db = Database::new(app.mount_state(&profile).join("mount.sqlite3"));
+        db.init().unwrap();
+        db.queue_remote_delete("pending", "/pending").unwrap();
+        assert_eq!(app.status().unwrap()["overall"]["pending"], 1);
+
+        fs::write(db.path(), b"unreadable cache").unwrap();
+        let selected = app
+            .select_profile(&json!({"id":"a","revision":"rev-a"}))
+            .unwrap();
+        let status = &selected["status"];
+        assert_eq!(status["profile"], "a");
+        assert_eq!(status["overall"]["pending"], 1);
+        let other = status["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["profile"] == "b")
+            .unwrap();
+        assert_eq!(other["cache"]["status_error"], true);
+        assert_eq!(other["cache"]["pending"], 1);
+        assert!(app.cache(&profile, CacheRequest::Inspect).is_err());
+    }
+
     #[test]
     fn selecting_retained_connections_keeps_identity_data_and_other_connection_online() {
         let root = tempfile::tempdir().unwrap();
@@ -906,5 +1003,181 @@ mod tests {
         assert_eq!(fs::read(output).unwrap(), b"original-account");
         app.disconnect_profile("a").unwrap();
         assert!(app.online("b"));
+    }
+
+    fn review_call(app: &mut App, op: &str, args: Value) -> anyhow::Result<Value> {
+        app.handle(
+            &Request {
+                id: 1,
+                op: op.into(),
+                args,
+            },
+            Arc::default(),
+            &Arc::new(Mutex::new(std::io::stdout())),
+        )
+    }
+
+    #[test]
+    fn review_rename_connection_retains_versioned_backup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        for kind in ["baidu", "icloud"] {
+            let mut info = json!({
+                "kind": kind, "name": "Before", "id": kind,
+                "network_route": "system", "mount_path": root.path().join(kind)
+            });
+            review_call(&mut app, "save_profile", info.clone())?;
+            fs::create_dir_all(app.profile(kind)?.option(&format!("{kind}_state")))?;
+            let response = review_call(
+                &mut app,
+                "save_backups",
+                json!({"id":kind,"strategy":"versioned","folders":[]}),
+            )?;
+            assert_eq!(response["strategy"], "versioned");
+            info["name"] = json!("After");
+            review_call(&mut app, "save_profile", info.clone())?;
+            assert_eq!(app.profile(kind)?.name, "After");
+            app.config = app.state.read("profiles.json")?;
+            let backups = review_call(&mut app, "backups", json!({"id":kind}))?;
+            assert_eq!(backups["strategy"], "versioned", "{kind}");
+
+            // A generic profile edit cannot set the strategy or carry it to
+            // a different cloud root or private login directory.
+            info["backup_strategy"] = json!("replace");
+            review_call(&mut app, "save_profile", info.clone())?;
+            assert_eq!(app.profile(kind)?.option("backup_strategy"), "versioned");
+            if kind == "baidu" {
+                info["root_path"] = json!("/other");
+            } else {
+                info["icloud_state"] = json!(root.path().join("another-login"));
+            }
+            info["backup_strategy"] = json!("versioned");
+            review_call(&mut app, "save_profile", info)?;
+            assert!(app.profile(kind)?.option("backup_strategy").is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+    #[test]
+    fn review_profile_edit_does_not_hide_unsent_data_or_reactivate_login() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        let mut info = json!({
+            "kind":"baidu", "id":"edited", "name":"Before",
+            "network_route":"system", "mount_path":root.path().join("edited")
+        });
+        review_call(&mut app, "save_profile", info.clone())?;
+        let old = app.profile("edited")?;
+        let session = "session-edited.json";
+        let binding = "old-binding";
+        app.state.save(
+            session,
+            &json!({"kind":"baidu","revision":old.revision,"binding":binding}),
+        )?;
+        let account = twodrive_dev::mount_write::account_cache(&app.mount_state(&old), binding);
+        let dir = account.join("vfs/vfsMeta/namespace");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("file"), br#"{"Dirty":true}"#)?;
+
+        // Reusing a profile ID must not strand the previous private cache.
+        for (field, value) in [("kind", "icloud"), ("root_path", "/other")] {
+            let mut changed = info.clone();
+            changed[field] = json!(value);
+            let error = review_call(&mut app, "save_profile", changed).unwrap_err();
+            assert!(error.to_string().contains("缓存"));
+            assert_eq!(app.profile("edited")?.revision, old.revision);
+        }
+        info["name"] = json!("After");
+        review_call(&mut app, "save_profile", info)?;
+        let edited = app.profile("edited")?;
+        assert_ne!(edited.revision, old.revision);
+        assert!(app.saved_session(&edited).is_none());
+        assert_eq!(app.cache(&edited, CacheRequest::Inspect)?["pending"], 1);
+        for op in ["remove_profile", "sign_out"] {
+            let error = review_call(&mut app, op, json!({"id":"edited"})).unwrap_err();
+            assert!(error.to_string().contains("缓存"));
+        }
+        assert!(app.saved_session(&app.profile("edited")?).is_none());
+
+        // A new identity has its own cache. Never scan all earlier identities.
+        app.state.save(
+            session,
+            &json!({"kind":"baidu","revision":edited.revision,"binding":"new-binding"}),
+        )?;
+        assert_eq!(app.cache(&edited, CacheRequest::Inspect)?["pending"], 0);
+        assert_eq!(fs::read(dir.join("file"))?, br#"{"Dirty":true}"#);
+        Ok(())
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+    #[test]
+    fn review_dirty_legacy_cache_blocks_profile_removal() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        for kind in ["baidu", "icloud"] {
+            review_call(
+                &mut app,
+                "save_profile",
+                json!({
+                    "kind":kind, "id":kind, "name":"Review",
+                    "network_route":"system", "mount_path":root.path().join(kind)
+                }),
+            )?;
+            let p = app.profile(kind)?;
+            let binding = "fixture-account";
+            app.state.save(
+                &format!("session-{kind}.json"),
+                &json!({"kind":kind,"revision":p.revision,"binding":binding}),
+            )?;
+            let mount = app.mount_state(&p);
+            let account = twodrive_dev::mount_write::account_cache(&mount, binding);
+            let saved = fs::read(app.state.dir.join("profiles.json"))?;
+            let blocked = |app: &mut App| -> anyhow::Result<()> {
+                #[cfg(target_os = "linux")]
+                assert!(native_mount::ensure_native_migration(&mount, binding).is_err());
+                for op in ["remove_profile", "sign_out"] {
+                    let error = review_call(app, op, json!({"id":kind})).unwrap_err();
+                    assert!(error.to_string().contains("缓存"), "{kind} {op}: {error}");
+                    assert!(app.saved_session(&app.profile(kind)?).is_some());
+                    assert_eq!(fs::read(app.state.dir.join("profiles.json"))?, saved);
+                }
+                Ok(())
+            };
+            let database = mount.join("mount.sqlite3");
+            #[cfg(target_os = "linux")]
+            let old_vfs = mount.join("linux-readonly/vfs");
+            #[cfg(windows)]
+            let old_vfs = account.join("vfs");
+            for (with_db, vfs) in [(false, account.join("vfs")), (true, old_vfs)] {
+                if with_db {
+                    Database::new(database.clone()).init()?;
+                }
+                let dir = vfs.join("vfsMeta/namespace");
+                fs::create_dir_all(&dir)?;
+                let metadata = dir.join("file");
+                fs::write(&metadata, br#"{"Dirty":true}"#)?;
+                blocked(&mut app)?;
+                assert_eq!(app.cache(&p, CacheRequest::Inspect)?["pending"], 1);
+                assert_eq!(database.exists(), with_db);
+                assert_eq!(fs::read(&metadata)?, br#"{"Dirty":true}"#);
+                fs::write(&metadata, br#"{"Dirty":false}"#)?;
+            }
+            let recovery = account.join("write-recovery");
+            fs::create_dir_all(&recovery)?;
+            let edit = recovery.join("edit.content");
+            fs::write(&edit, b"unsynchronized")?;
+            blocked(&mut app)?;
+            assert_eq!(fs::read(&edit)?, b"unsynchronized");
+            fs::remove_file(edit)?;
+            let op = if kind == "baidu" {
+                "remove_profile"
+            } else {
+                "sign_out"
+            };
+            review_call(&mut app, op, json!({"id":kind}))?;
+            assert!(app.profile(kind).is_err());
+        }
+        Ok(())
     }
 }

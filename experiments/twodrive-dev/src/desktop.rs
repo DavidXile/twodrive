@@ -51,6 +51,9 @@ mod sharing;
 #[cfg(all(target_os = "linux", feature = "mount"))]
 #[path = "desktop_stale_mount.rs"]
 mod stale_mount;
+#[cfg(windows)]
+#[path = "desktop_windows_startup.rs"]
+mod windows_startup;
 
 #[derive(Parser)]
 struct Args {
@@ -223,9 +226,16 @@ fn drain_errors(process: &mut Process, network: Arc<Diagnostics>) {
     }
 }
 
+enum CacheRequest {
+    Status,
+    Inspect,
+    Clear,
+}
+
 struct App {
     inactive: HashMap<String, connections::Parked>,
     jobs: connections::Jobs,
+    displayed_caches: HashMap<String, (String, Value)>,
     native_fixture: local_files::NativeFixture,
     native_runtime: cfapi_runtime::Runtime,
     args: Args,
@@ -269,6 +279,14 @@ impl App {
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
     }
+    fn require_native_sync_stopped(&mut self, id: &str) -> anyhow::Result<()> {
+        let native = self.native_runtime.status(&self.state)?;
+        ensure!(
+            native["profile"].as_str() != Some(id) || native["running"] != true,
+            "请先停止此账户的 CFAPI 原生同步"
+        );
+        Ok(())
+    }
     fn public_profiles(&self) -> Value {
         let profiles: Vec<_> = self
             .config
@@ -288,20 +306,31 @@ impl App {
     fn mount_state(&self, p: &Profile) -> PathBuf {
         self.state.dir.join(format!("mount-{}", p.id))
     }
-    fn cache(&self, p: &Profile, clear: bool) -> anyhow::Result<Value> {
+    fn ensure_profile_cache_resolved(&self, p: &Profile) -> anyhow::Result<()> {
+        let cache = self.cache(p, CacheRequest::Inspect)?;
+        ensure!(
+            cache["pending"] == 0 && cache["recovery_files"].as_u64().unwrap_or(0) == 0,
+            "此连接有待上传或恢复的缓存，请先处理后再切换账户或根目录、移除配置或退出登录"
+        );
+        Ok(())
+    }
+    fn cache(&self, p: &Profile, request: CacheRequest) -> anyhow::Result<Value> {
         let path = self.mount_state(p).join("mount.sqlite3");
-        if !path.exists() {
-            #[cfg(windows)]
-            return native_mount::cache_status(self, p);
-            #[cfg(all(target_os = "linux", feature = "mount"))]
-            if providers::uses_readonly_bridge(p) {
-                return native_mount::cache_status(self, p);
-            }
-            #[cfg(not(windows))]
+        if !path.try_exists()? {
+            // The former VFS can hold unsent changes before the first
+            // TwoDriveFS mount has created its SQLite database.
+            #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+            return native_mount::profile_cache_status(self, p, request);
+            #[cfg(not(any(windows, all(target_os = "linux", feature = "mount"))))]
             return Ok(json!({"bytes":0,"pending":0,"released":0}));
         }
-        let db = Database::new(path);
-        db.init()?;
+        let db = if matches!(request, CacheRequest::Status) {
+            Database::for_cache_status(path)
+        } else {
+            let db = Database::new(path);
+            db.init()?;
+            db
+        };
         let deletes = db.pending_deletes()?;
         let deferred = deletes
             .iter()
@@ -325,7 +354,11 @@ impl App {
             .filter(|d| !d.retry_due(twodrive_core::now_unix()))
             .map(|d| d.next_retry_unix)
             .min();
-        let released = if clear { db.prune_cache(0)? } else { 0 };
+        let released = if matches!(request, CacheRequest::Clear) {
+            db.prune_cache(0)?
+        } else {
+            0
+        };
         let records = db.cache_status_records()?;
         let pending = records
             .iter()
@@ -333,6 +366,7 @@ impl App {
                 matches!(
                     r.state,
                     FileState::Writing
+                        | FileState::Incomplete
                         | FileState::Dirty
                         | FileState::Uploading
                         | FileState::Conflict
@@ -341,14 +375,14 @@ impl App {
             })
             .count()
             + deletes.len()
-            + db.pending_metadata_operations()?.len();
+            + db.pending_metadata_count()?;
         let bytes: u64 = records
             .iter()
             .filter_map(|r| r.cache_path.as_ref())
             .filter_map(|p| fs::metadata(p).ok())
             .map(|m| m.len())
             .sum();
-        let mut waiting: Vec<_> = records.iter().filter(|r| matches!(r.state, FileState::Writing | FileState::Dirty | FileState::Uploading | FileState::Conflict | FileState::Error)).take(30).map(|r| json!({"name":r.metadata.name,"path":r.metadata.path,"kind":"upload","state":if matches!(r.state, FileState::Conflict | FileState::Error) {"需要处理"} else {"等待同步"},"bytes_done":0,"bytes_total":r.metadata.size})).collect();
+        let mut waiting: Vec<_> = records.iter().filter(|r| matches!(r.state, FileState::Writing | FileState::Incomplete | FileState::Dirty | FileState::Uploading | FileState::Conflict | FileState::Error)).take(30).map(|r| json!({"name":r.metadata.name,"path":r.metadata.path,"kind":"upload","state":if matches!(r.state, FileState::Incomplete | FileState::Conflict | FileState::Error) {"需要处理"} else {"等待同步"},"bytes_done":0,"bytes_total":r.metadata.size})).collect();
         waiting.extend(deletes.iter().take(30_usize.saturating_sub(waiting.len())).map(|d| json!({
             "name":d.path.rsplit('/').next().unwrap_or(""),"kind":"delete",
             "state":if matches!(d.failure_kind, Some(twodrive_core::DeleteFailureKind::Permission | twodrive_core::DeleteFailureKind::Authentication | twodrive_core::DeleteFailureKind::Rejected)) {"云端删除被拒绝，任务已保留"} else {"本地已删除，云端删除待确认"},
@@ -359,7 +393,7 @@ impl App {
         result["legacy_pending"] = json!(pending);
         #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
         {
-            let native = native_mount::cache_status(self, p)?;
+            let native = native_mount::profile_cache_status(self, p, request)?;
             result["pending"] = json!(pending as u64 + native["pending"].as_u64().unwrap_or(0));
             for key in [
                 "write_error",
@@ -418,7 +452,7 @@ impl App {
             }
             if check_pending && providers::editable(p) {
                 ensure!(
-                    self.cache(p, false)?["pending"] == 0,
+                    self.cache(p, CacheRequest::Inspect)?["pending"] == 0,
                     "挂载仍有未上传或冲突的数据，请先完成同步；缓存已保留"
                 );
             }
@@ -655,7 +689,7 @@ impl App {
         #[cfg(windows)]
         return Ok(
             PathBuf::from(std::env::var_os("APPDATA").context("APPDATA missing")?)
-                .join("Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.vbs"),
+                .join("Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.lnk"),
         );
         #[cfg(not(windows))]
         {
@@ -667,6 +701,14 @@ impl App {
                 );
             Ok(config.join("autostart/twodrive-dav.desktop"))
         }
+    }
+    fn autostart_enabled(&self) -> anyhow::Result<bool> {
+        let path = self.autostart_path()?;
+        #[cfg(windows)]
+        if path.with_extension("vbs").is_file() {
+            return Ok(true);
+        }
+        Ok(path.is_file())
     }
     fn capabilities(&self) -> Value {
         let c = self
@@ -719,38 +761,25 @@ impl App {
                 "path":a["mount_path"],"writable":a["writable"],"readonly":a["mount_readonly"],"failed":a["mount_failed"]})
             })
             .collect();
-        let gateway_dead = self
-            .gateway
-            .as_mut()
-            .is_some_and(|p| p.0.try_wait().ok().flatten().is_some());
-        let mount_dead = self
-            .mounted
-            .as_mut()
-            .is_some_and(|p| p.0.try_wait().ok().flatten().is_some());
-        if gateway_dead {
-            self.backend = None;
-        }
-        let cache = self.connected.as_ref().and_then(|profile| {
-            accounts
-                .iter()
-                .find(|account| account["profile"].as_str() == Some(profile.id.as_str()))
-                .map(|account| account["cache"].clone())
+        // Reuse only this poll's per-account observations. Rereading files
+        // here can mix two revisions of the same report in a single reply.
+        let active = self.connected.as_ref().and_then(|profile| {
+            accounts.iter().find(|account| {
+                account["profile"] == profile.id && account["revision"] == profile.revision
+            })
         });
-        let backup = self
-            .connected
-            .as_ref()
-            .map(|p| backup::report(&self.state, p))
-            .transpose()?;
-        let mount_activity: Value = self
-            .connected
-            .as_ref()
-            .and_then(|p| fs::read(self.mount_state(p).join("activity.json")).ok())
-            .and_then(|s| serde_json::from_slice(&s).ok())
-            .unwrap_or(json!({"active":[]}));
-        let backup_failed = self
-            .backup
-            .as_mut()
-            .is_some_and(|p| p.0.try_wait().ok().flatten().is_some());
+        let cache = active.map(|a| &a["cache"]);
+        let backup = active.map(|a| &a["backup"]);
+        let mount_activity = active
+            .map(|a| a["mount_activity"].clone())
+            .unwrap_or_else(|| json!({"active":[]}));
+        let gateway_dead = active.is_some_and(|a| a["gateway_failed"] == true);
+        let mount_dead = active.is_some_and(|a| a["mount_failed"] == true);
+        let backup_failed = active.is_some_and(|a| a["backup_failed"] == true);
+        let connections: Vec<_> = accounts.iter()
+            .filter(|a| a["connected"] == true)
+            .map(|a| json!({"id":a["profile"], "revision":a["revision"], "account_name":a["account_name"]}))
+            .collect();
         let network = self.network.snapshot();
         let mount_support = {
             #[cfg(windows)]
@@ -781,12 +810,12 @@ impl App {
             "sync_policy":twodrive_dev::sync_policy::SyncPolicy::load(&self.state.dir)?,
             "cfapi":self.native_runtime.status(&self.state)?,
             "connected":self.backend.is_some(),"profile":self.connected.as_ref().map(|p|&p.id),
-            "multi_connection":true,"storage_usage":true,"connections":self.config.profiles.iter().filter(|p|self.online(&p.id)).map(|p|json!({"id":p.id,"revision":p.revision,"account_name":self.account_name(p)})).collect::<Vec<_>>(),
+            "multi_connection":true,"storage_usage":true,"connections":connections,
             "mounted":self.mounted.is_some(),"mount_failed":mount_dead,"gateway_failed":gateway_dead,"mount_support":mount_support,
             "accounts":accounts,"overall":overall,"mounts":mounts,
             "cache":cache,"network":network,
-            "account_name": self.connected.as_ref().and_then(|p| self.account_name(p)),
-            "autostart":self.autostart_path()?.exists()}),
+            "account_name": active.map(|a| &a["account_name"]),
+            "autostart":self.autostart_enabled()?}),
         )
     }
     fn handle(
@@ -880,11 +909,7 @@ impl App {
                     matches!(p.network_route.as_str(), "auto" | "direct" | "system"),
                     "invalid network route"
                 );
-                let native = self.native_runtime.status(&self.state)?;
-                ensure!(
-                    native["profile"].as_str() != Some(&p.id) || native["running"] != true,
-                    "请先停止此账户的 CFAPI 原生同步"
-                );
+                self.require_native_sync_stopped(&p.id)?;
                 ensure!(!self.online(&p.id), "请先断开连接再编辑配置");
                 ensure!(
                     !p.name.trim().is_empty() && p.name.len() <= 120,
@@ -901,6 +926,13 @@ impl App {
                 providers::retain_secrets(&mut p, previous, a["clear_password"] == true);
                 providers::prepare(&mut p, &self.state)?;
                 providers::validate(&p)?;
+                if let Some(old) = previous {
+                    if providers::same_profile_identity(&p, old)? {
+                        providers::retain_backup_strategy(&mut p, old)?;
+                    } else {
+                        self.ensure_profile_cache_resolved(old)?;
+                    }
+                }
                 self.native_runtime
                     .retain_profile_binding(&self.state, previous, &mut p)?;
                 let mut next = self.config.clone();
@@ -917,10 +949,7 @@ impl App {
                 let id = string(a, "id")?;
                 ensure!(!self.online(id), "请先断开连接");
                 let p = self.profile(id)?;
-                ensure!(
-                    self.cache(&p, false)?["pending"] == 0,
-                    "此连接有待恢复的缓存，不能删除配置"
-                );
+                self.ensure_profile_cache_resolved(&p)?;
                 let mut next = self.config.clone();
                 next.profiles.retain(|p| p.id != id);
                 if next.selected.as_deref() == Some(id) {
@@ -1053,7 +1082,8 @@ impl App {
             "sign_out" => {
                 let id = string(a, "id")?.to_owned();
                 let p = self.profile(&id)?;
-                ensure!(self.cache(&p, false)?["pending"] == 0, "请先处理待上传缓存");
+                self.require_native_sync_stopped(&id)?;
+                self.ensure_profile_cache_resolved(&p)?;
                 self.disconnect_profile(&id)?;
                 providers::sign_out(&p)?;
                 self.config.profiles.retain(|p| p.id != id);
@@ -1068,38 +1098,34 @@ impl App {
                 if a["enabled"] == true {
                     ensure!(self.args.launcher.is_file(), "installed launcher not found");
                     fs::create_dir_all(path.parent().unwrap())?;
-                    let launcher = self.args.launcher.to_string_lossy();
-                    ensure!(
-                        !launcher.contains(['\n', '\r', '%']),
-                        "unsupported launcher path"
-                    );
                     #[cfg(not(windows))]
-                    let escaped = launcher
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                        .replace('`', "\\`")
-                        .replace('$', "\\$");
-                    #[cfg(not(windows))]
-                    fs::write(
-                        &path,
-                        format!(
-                            "[Desktop Entry]\nType=Application\nName=TwoDrive\nExec=\"{escaped}\" --background\nIcon=twodrive-dav-minimal\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-                        ),
-                    )?;
-                    #[cfg(windows)]
                     {
-                        let escaped = launcher.replace('"', "\"\"");
-                        let script = format!(
-                            "CreateObject(\"WScript.Shell\").Run \"\"\"{escaped}\"\" --background\", 0, False\r\n"
+                        let launcher = self.args.launcher.to_string_lossy();
+                        ensure!(
+                            !launcher.contains(['\n', '\r', '%']),
+                            "unsupported launcher path"
                         );
-                        let bytes: Vec<u8> = std::iter::once(0xfeffu16)
-                            .chain(script.encode_utf16())
-                            .flat_map(u16::to_le_bytes)
-                            .collect();
-                        fs::write(&path, bytes)?;
+                        let escaped = launcher
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('`', "\\`")
+                            .replace('$', "\\$");
+                        fs::write(
+                            &path,
+                            format!(
+                                "[Desktop Entry]\nType=Application\nName=TwoDrive\nExec=\"{escaped}\" --background\nIcon=twodrive-dav-minimal\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+                            ),
+                        )?;
                     }
-                } else if path.exists() {
-                    fs::remove_file(path)?;
+                    #[cfg(windows)]
+                    windows_startup::save(&path, &self.args.launcher, &self.args.state)?;
+                } else if path.is_file() {
+                    fs::remove_file(&path)?;
+                }
+                // A pre-shortcut installation may still have the legacy launcher.
+                #[cfg(windows)]
+                if path.with_extension("vbs").is_file() {
+                    fs::remove_file(path.with_extension("vbs"))?;
                 }
                 self.status()
             }
@@ -1117,7 +1143,14 @@ impl App {
             }
             "cache_info" | "clear_cache" => {
                 let p = self.profile(string(a, "id")?)?;
-                self.cache(&p, req.op == "clear_cache")
+                self.cache(
+                    &p,
+                    if req.op == "clear_cache" {
+                        CacheRequest::Clear
+                    } else {
+                        CacheRequest::Inspect
+                    },
+                )
             }
             "mount" | "unmount" => self.mount_profile(a, req.op == "mount", &cancel),
             "list" | "mkdir" | "rename" | "delete" | "upload" | "download" | "mounted_file"
@@ -1161,6 +1194,7 @@ pub fn run() -> anyhow::Result<()> {
         network: Arc::default(),
         inactive: HashMap::new(),
         jobs: HashMap::new(),
+        displayed_caches: HashMap::new(),
         native_fixture: local_files::NativeFixture::default(),
         native_runtime: cfapi_runtime::Runtime::default(),
     };
@@ -1291,7 +1325,9 @@ pub fn run() -> anyhow::Result<()> {
                 Ok(value) => json!({"id":req.id,"ok":true,"result":value}),
                 Err(error) => {
                     let mut reply = json!({"id":req.id,"ok":false,"error":error.to_string()});
-                    if error.is::<twodrive_dev::google::auth::ReauthorizationRequired>() {
+                    if error.is::<twodrive_dev::google::auth::ReauthorizationRequired>()
+                        || error.is::<twodrive_dev::rclone_drive::ReauthorizationRequired>()
+                    {
                         reply["code"] = json!("reauthorize");
                     }
                     reply
@@ -1424,6 +1460,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1516,6 +1553,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1561,6 +1599,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1577,7 +1616,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let report = app.cache(&active, false).unwrap();
+        let report = app.cache(&active, CacheRequest::Inspect).unwrap();
         assert_eq!(report["pending"], 1);
         assert_eq!(report["deletes_rejected"], 1);
         assert_eq!(report["deletes_deferred"], 1);
@@ -1602,7 +1641,26 @@ mod tests {
             "private-cloud-id"
         );
         assert_eq!(db.pending_deletes().unwrap()[0].next_retry_unix, 0);
-        assert_eq!(app.cache(&active, true).unwrap()["deletes_pending"], 1);
+        assert_eq!(
+            app.cache(&active, CacheRequest::Clear).unwrap()["deletes_pending"],
+            1
+        );
+        db.remove_pending_delete("private-cloud-id").unwrap();
+        let partial = directory.join("incomplete");
+        fs::write(&partial, b"partial").unwrap();
+        db.create_local_file("local-upload-partial", "/save", &partial)
+            .unwrap();
+        db.mark_incomplete_write("local-upload-partial", &partial, Some(7))
+            .unwrap();
+        let report = app.cache(&active, CacheRequest::Status).unwrap();
+        assert_eq!(report["pending"], 1);
+        assert_eq!(report["waiting"][0]["state"], "需要处理");
+        assert!(app.ensure_profile_cache_resolved(&active).is_err());
+        assert_eq!(
+            app.cache(&active, CacheRequest::Clear).unwrap()["pending"],
+            1
+        );
+        assert_eq!(fs::read(partial).unwrap(), b"partial");
     }
     #[test]
     fn connected_account_can_manage_other_profiles_without_changing_active_revision() {
@@ -1637,6 +1695,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };
@@ -1753,6 +1812,7 @@ mod tests {
             network: Arc::default(),
             inactive: HashMap::new(),
             jobs: HashMap::new(),
+            displayed_caches: HashMap::new(),
             native_fixture: local_files::NativeFixture::default(),
             native_runtime: cfapi_runtime::Runtime::default(),
         };

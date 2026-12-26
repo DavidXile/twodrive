@@ -28,6 +28,47 @@ def run(args):
         profiles = []
         payloads = {}
         try:
+            if os.name == 'nt':
+                # Both APPDATA and the custom state are inside the fixture.
+                state = root / 'custom state 账号 🧪'
+                engine = desktop.Engine(args.engine, args.peer, root, state_path=state)
+                entry = root / 'config/Microsoft/Windows/Start Menu/Programs/Startup/TwoDrive Development.lnk'
+                assert not engine.call('status')['autostart']
+                legacy = entry.with_suffix('.vbs')
+                legacy.parent.mkdir(parents=True)
+                legacy.touch()
+                assert engine.call('status')['autostart'], 'legacy entry was not recognized'
+                assert engine.call('autostart', {'enabled': True})['autostart']
+                assert entry.is_file() and not legacy.exists()
+                # WScript.Shell round-trips arguments through the active ANSI
+                # code page. Read the saved Unicode link through Shell32 instead,
+                # without resolving or launching its target.
+                environment = {k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'}
+                environment['TEST_LINK'] = str(entry)
+                inspect = """
+                    $ErrorActionPreference = 'Stop'
+                    $shell = [Activator]::CreateInstance([type]::GetTypeFromProgID('Shell.Application'))
+                    $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($env:TEST_LINK))
+                    $link = $folder.ParseName([IO.Path]::GetFileName($env:TEST_LINK)).GetLink
+                    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                    [Console]::WriteLine($link.Path)
+                    [Console]::WriteLine($link.WorkingDirectory)
+                    [Console]::WriteLine($link.Arguments)
+                """
+                result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', inspect],
+                                        capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+                                        env=environment)
+                if result.returncode:
+                    raise AssertionError(f'Cannot inspect login shortcut: {result.stderr.decode(errors="replace")[:500]}')
+                target, directory, arguments = result.stdout.decode('utf-8-sig').splitlines()
+                assert Path(target).samefile(args.peer), 'login target is not the configured launcher'
+                assert Path(directory).samefile(Path(args.peer).resolve().parent), 'incorrect working directory'
+                assert arguments == f'--background --state "{state}"', 'incorrect background or state arguments'
+                assert not engine.call('autostart', {'enabled': False})['autostart']
+                assert not entry.exists() and not legacy.exists()
+                engine.close()
+                engine = None
+                report['checks']['login_launcher_preserves_custom_state'] = True
             for name in ['a', 'b']:
                 share = root / ('share-' + name)
                 share.mkdir()

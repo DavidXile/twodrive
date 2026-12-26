@@ -501,7 +501,24 @@ impl RemoteFs {
                     .list_directory_checked(path, &mut || self.check())
                     .map_err(|_| FsError::GeneralFailure)
             })
-            .and_then(|entries| Self::validated_entries(path, entries));
+            .and_then(|entries| Self::validated_entries(path, entries))
+            .and_then(|entries| {
+                if let Some(writer) = &self.0.writer {
+                    // Recheck after waiting for the writer. Release the display
+                    // lock before any synchronous version I/O.
+                    writer
+                        .observe_many(entries.values(), || {
+                            !self.0.stop.load(Ordering::Relaxed)
+                                && self
+                                    .0
+                                    .directories
+                                    .lock()
+                                    .is_ok_and(|cache| cache.generation == generation)
+                        })
+                        .map_err(|_| FsError::GeneralFailure)?;
+                }
+                Ok(entries)
+            });
         let mut cache = self
             .0
             .directories
@@ -512,26 +529,17 @@ impl RemoteFs {
             // Never republish its pre-mutation snapshot, including on failure.
             result = Err(FsError::GeneralFailure);
         }
-        if let Some(entries) = result.as_ref().ok().cloned() {
-            let observed = self.0.writer.as_ref().map_or(Ok(()), |writer| {
-                // First observed version remains conservative; every mutation
-                // compares it to live metadata before changing the remote.
-                writer.observe_many(&entries.values().cloned().collect::<Vec<_>>())
-            });
-            if observed.is_ok() {
-                if let Ok(mut contents) = self.0.cache.lock() {
-                    contents.retain(|item| {
-                        let parent = item.meta.path.rsplit_once('/').map(|(p, _)| p);
-                        parent != Some(path.trim_end_matches('/'))
-                            || entries
-                                .get(&item.meta.path)
-                                .is_some_and(|entry| same(&item.meta, entry))
-                    });
-                }
-                Self::remember(&mut cache, path.into(), entries);
-            } else {
-                result = Err(FsError::GeneralFailure);
+        if let Ok(entries) = &result {
+            if let Ok(mut contents) = self.0.cache.lock() {
+                contents.retain(|item| {
+                    let parent = item.meta.path.rsplit_once('/').map(|(p, _)| p);
+                    parent != Some(path.trim_end_matches('/'))
+                        || entries
+                            .get(&item.meta.path)
+                            .is_some_and(|entry| same(&item.meta, entry))
+                });
             }
+            Self::remember(&mut cache, path.into(), entries.clone());
         }
         // A failed refresh never replaces the last complete snapshot with [];
         // a genuinely successful empty listing still replaces it normally.
@@ -1022,7 +1030,7 @@ impl Bridge {
             let entries = RemoteFs::validated_entries("/", entries)
                 .map_err(|_| anyhow::anyhow!("invalid initial directory listing"))?;
             if let Some(writer) = &writer {
-                writer.observe_many(&entries.values().cloned().collect::<Vec<_>>())?;
+                writer.observe_many(entries.values(), || true)?;
             }
             RemoteFs::remember(&mut directories, "/".into(), entries);
             directories.samples.front_mut().unwrap().checked = checked;

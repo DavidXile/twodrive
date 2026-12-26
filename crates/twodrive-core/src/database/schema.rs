@@ -33,9 +33,10 @@ impl Database {
                 pin_inheritance_blocked INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_files_parent_path ON files(parent_path);
-            CREATE INDEX IF NOT EXISTS idx_files_cache_status ON files(path)
+            CREATE INDEX IF NOT EXISTS idx_files_cache_status_v2 ON files(path)
                 WHERE cache_path IS NOT NULL
-                   OR state IN ('writing', 'dirty', 'uploading', 'conflict', 'error');
+                   OR state IN ('writing', 'incomplete', 'dirty', 'uploading', 'conflict', 'error');
+            DROP INDEX IF EXISTS idx_files_cache_status;
             CREATE TABLE IF NOT EXISTS app_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -129,6 +130,16 @@ impl Database {
         ensure_column(
             &conn,
             "files",
+            "pending_delta_delete_id",
+            "ALTER TABLE files ADD COLUMN pending_delta_delete_id TEXT",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_pending_delta_delete ON files(pending_delta_delete_id)
+             WHERE pending_delta_delete_id IS NOT NULL",
+        )?;
+        ensure_column(
+            &conn,
+            "files",
             "release_pending",
             "ALTER TABLE files ADD COLUMN release_pending INTEGER NOT NULL DEFAULT 0",
         )?;
@@ -145,6 +156,9 @@ impl Database {
             "ALTER TABLE files ADD COLUMN local_mode INTEGER",
         )?;
         for (table, column) in [
+            ("pending_metadata_operations", "source_path"),
+            ("files", "upload_create_sha256"),
+            ("pending_deletes", "upload_create_sha256"),
             ("files", "upload_path"),
             ("files", "upload_target_id"),
             ("files", "upload_cache_path"),
@@ -162,6 +176,12 @@ impl Database {
                 &format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"),
             )?;
         }
+        // Old databases acquire local_id in the migration immediately above.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_deletes_local
+             ON pending_deletes(local_id, queued_unix, path) WHERE local_id IS NOT NULL",
+            [],
+        )?;
         conn.execute(
             "UPDATE pending_deletes SET cloud_remote_id = remote_id
              WHERE local_id IS NULL AND cloud_remote_id IS NULL AND remote_id NOT LIKE 'local-upload-%'",

@@ -30,8 +30,16 @@ use twodrive_backend::DeltaResult;
 
 #[path = "deletion_tests.rs"]
 mod deletion_tests;
+#[path = "incomplete_tests.rs"]
+mod incomplete_tests;
+#[path = "inode_tests.rs"]
+mod inode_tests;
 #[path = "office_owner_tests.rs"]
 mod office_owner_tests;
+#[path = "replacement_tests.rs"]
+mod replacement_tests;
+#[path = "resize_tests.rs"]
+mod resize_tests;
 
 #[derive(Debug)]
 struct FailingBackend {
@@ -1437,6 +1445,46 @@ fn path_truncate_is_local_and_queues_an_upload() {
 }
 
 #[test]
+fn parent_receipt_wakes_children_that_already_yielded_without_a_recovery_scan() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let db = Database::new(root.path().join("queue.sqlite3"));
+    db.init()?;
+    let backend = Arc::new(MockBackend::new());
+    db.create_local_directory("local-upload-root", "/new")?;
+    db.create_local_directory("local-upload-child", "/new/sub")?;
+    let id = "local-upload-paper";
+    let cache = root.path().join("paper.cache");
+    fs::write(&cache, b"paper")?;
+    db.create_local_file(id, "/new/sub/paper", &cache)?;
+    db.mark_dirty_with_size(id, 5)?;
+    // Force the same ordering as a slow parent and faster siblings. There
+    // is no periodic recovery thread to hide a missed notification.
+    let pool = crate::upload_queue::UploadPool::new(
+        db.clone(),
+        root.path().to_owned(),
+        backend.clone(),
+        1,
+    );
+    for task in [id, "local-upload-child", "local-upload-root"] {
+        pool.enqueue(task.to_owned())?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while db.get_by_remote_id(id)?.unwrap().state != FileState::Cached {
+        if pool.sender.pending.lock().unwrap().is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(pool);
+    assert!(db.pending_metadata_operations()?.is_empty());
+    let file = backend.get_metadata_by_path("/new/sub/paper")?.unwrap();
+    assert_eq!(backend.download(&file.remote_id)?, b"paper");
+    assert_eq!(db.get_by_remote_id(id)?.unwrap().state, FileState::Cached);
+    Ok(())
+}
+
+#[test]
 fn child_sync_waits_for_parent_move_and_rejects_stale_jobs() {
     let root = test_root("child-sync-parent-move");
     fs::create_dir_all(&root).unwrap();
@@ -2580,19 +2628,38 @@ fn uploading_state_is_replayed_after_a_simulated_restart() {
     let test = TestFs::new("uploading-recovery");
     let cache_path = test.root.join("uploading.cache");
     fs::write(&cache_path, b"uploading before restart").unwrap();
-    let metadata = MetadataEntry::new_file("uploading-id", "/uploading.txt", 0, 1, "etag");
+    let metadata = test
+        .fs
+        .backend
+        .upload("/uploading.txt", Vec::new())
+        .unwrap();
     test.fs.db.upsert_metadata(&metadata).unwrap();
-    test.fs.db.mark_cached("uploading-id", &cache_path).unwrap();
     test.fs
         .db
-        .mark_state("uploading-id", FileState::Uploading)
+        .mark_cached(&metadata.remote_id, &cache_path)
         .unwrap();
+    test.fs
+        .db
+        .mark_dirty_with_size(&metadata.remote_id, 24)
+        .unwrap();
+    let old = test
+        .fs
+        .db
+        .get_by_remote_id(&metadata.remote_id)
+        .unwrap()
+        .unwrap();
+    assert!(test.fs.db.begin_upload(&old).unwrap());
 
     assert_eq!(
         recover_dirty_uploads(&test.fs.db, test.fs.backend.as_ref()).unwrap(),
         1
     );
     let recovered = test.fs.db.get_by_path("/uploading.txt").unwrap().unwrap();
+    assert_eq!(
+        recovered.cloud_remote_id.as_deref(),
+        Some(metadata.remote_id.as_str())
+    );
+    assert_ne!(recovered.metadata.etag, metadata.etag);
     assert_eq!(recovered.state, FileState::Cached);
     assert_eq!(
         test.fs
@@ -3020,6 +3087,78 @@ impl CloudBackend for ShallowBackend {
         self.inner.delete(id)
     }
 }
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3; uses an isolated temporary mount"]
+fn sleep_preparation_releases_cold_directory_requests() {
+    let root = test_root("sleep-directory");
+    let mount = root.join("mount");
+    fs::create_dir_all(&mount).unwrap();
+    let db = Database::new(root.join("db.sqlite3"));
+    db.init().unwrap();
+    let inner = Arc::new(MockBackend::new());
+    for name in ["/slow-lookup", "/slow-open"] {
+        db.upsert_metadata(&inner.create_folder(name).unwrap())
+            .unwrap();
+    }
+    inner
+        .upload("/slow-lookup/file.txt", b"metadata only".to_vec())
+        .unwrap();
+    let (started, waiting) = mpsc::channel();
+    let backend = ShallowBackend {
+        inner,
+        listed: Arc::default(),
+        downloads: Arc::default(),
+        slow: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        started,
+    };
+    let requests = crate::DirectoryRequests::default();
+    let filesystem = TwoDriveFs::new(db, root.join("cache"), backend.clone())
+        .unwrap()
+        .with_directory_requests(requests.clone());
+    let session = fuser::spawn_mount2(filesystem, &mount, &[]).unwrap();
+
+    let (done, finished) = mpsc::channel();
+    let lookup = mount.join("slow-lookup/file.txt");
+    let opening = mount.join("slow-open");
+    let lookup_worker = {
+        let (done, path) = (done.clone(), lookup.clone());
+        thread::spawn(move || done.send(fs::metadata(path).map(|_| ())).unwrap())
+    };
+    let open_worker = {
+        let path = opening.clone();
+        thread::spawn(move || done.send(fs::read_dir(path).map(|_| ())).unwrap())
+    };
+    for _ in 0..2 {
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    assert!(requests.prepare_for_sleep() >= 2);
+    for _ in 0..2 {
+        let result = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+    }
+    lookup_worker.join().unwrap();
+    open_worker.join().unwrap();
+    assert_eq!(
+        fs::metadata(&lookup).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    assert_eq!(
+        fs::read_dir(&opening).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    assert_eq!(requests.prepare_for_sleep(), 0);
+
+    requests.resume();
+    let (allowed, wake) = &*backend.slow;
+    *allowed.lock().unwrap() = true;
+    wake.notify_all();
+    assert!(fs::metadata(lookup).unwrap().is_file());
+    assert_eq!(fs::read_dir(opening).unwrap().count(), 0);
+    session.join();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 #[ignore = "requires isolated /dev/fuse, fusermount3 and gio"]
 fn shallow_mount_is_lazy_cache_aware_and_reads_while_metadata_is_stalled() {
@@ -3128,4 +3267,84 @@ fn shallow_mount_is_lazy_cache_aware_and_reads_while_metadata_is_stalled() {
     assert!(unmount.status.success());
     session.join();
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn restart_after_writing_does_not_require_same_path_move() -> anyhow::Result<()> {
+    struct StrictMoves(MockBackend);
+    impl CloudBackend for StrictMoves {
+        fn uses_directory_metadata(&self) -> bool {
+            true
+        }
+        fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
+            self.0.list_all()
+        }
+        fn download(&self, id: &str) -> anyhow::Result<Vec<u8>> {
+            self.0.download(id)
+        }
+        fn upload(&self, path: &str, content: Vec<u8>) -> anyhow::Result<MetadataEntry> {
+            self.0.upload(path, content)
+        }
+        fn create_folder(&self, path: &str) -> anyhow::Result<MetadataEntry> {
+            self.0.create_folder(path)
+        }
+        fn rename(&self, id: &str, path: &str) -> anyhow::Result<MetadataEntry> {
+            anyhow::ensure!(
+                self.get_metadata_by_path(path)?.is_none(),
+                "destination already exists"
+            );
+            self.0.rename(id, path)
+        }
+        fn delete(&self, id: &str) -> anyhow::Result<()> {
+            self.0.delete(id)
+        }
+    }
+    let t = TestFs::new("review-restart");
+    let db = &t.fs.db;
+    let backend = StrictMoves(MockBackend::new());
+    let cache = t.root.join("local");
+    let id = "local-upload-review-restart";
+    fs::write(&cache, b"A")?;
+    db.create_local_file(id, "/example", &cache)?;
+    db.mark_dirty_with_size(id, 1)?;
+    assert_eq!(recover_dirty_uploads(db, &backend)?, 1);
+    assert!(db.begin_cached_write(&db.get_by_path("/example")?.unwrap())?);
+    fs::write(&cache, b"new")?;
+    recover_interrupted_writes(db)?;
+    assert!(db.pending_metadata_operations()?.is_empty());
+    // Simulate the durable move left by the old recovery code.
+    db.move_subtree_and_queue(id, "/example")?;
+    assert_eq!(db.pending_metadata_operations()?.len(), 1);
+    for _ in 0..2 {
+        recover_pending_metadata_operations(db, &backend)?;
+        recover_dirty_uploads(db, &backend)?;
+    }
+    assert_eq!(fs::read(&cache)?, b"new");
+    assert!(
+        db.pending_metadata_operations()?.is_empty(),
+        "same-path move is stuck"
+    );
+    let current = backend.get_metadata_by_path("/example")?.unwrap();
+    assert_eq!(backend.download(&current.remote_id)?, b"new");
+
+    // A real interrupted rename still has to move the cloud object.
+    assert!(db.begin_cached_write(&db.get_by_path("/example")?.unwrap())?);
+    db.move_subtree_and_queue(id, "/renamed")?;
+    recover_interrupted_writes(db)?;
+    assert_eq!(recover_pending_metadata_operations(db, &backend)?, 1);
+    assert!(backend.get_metadata_by_path("/example")?.is_none());
+    assert!(backend.get_metadata_by_path("/renamed")?.is_some());
+
+    // A new version at that destination must not satisfy a stale move.
+    db.move_subtree_and_queue(id, "/renamed")?;
+    let before = db.get_by_path("/renamed")?.unwrap();
+    backend.upload("/renamed", b"external".to_vec())?;
+    assert_eq!(recover_pending_metadata_operations(db, &backend)?, 0);
+    assert_eq!(db.pending_metadata_operations()?.len(), 1);
+    assert_eq!(
+        db.get_by_path("/renamed")?.unwrap().metadata.etag,
+        before.metadata.etag
+    );
+    assert_eq!(fs::read(cache)?, b"new");
+    Ok(())
 }

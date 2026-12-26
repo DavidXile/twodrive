@@ -16,6 +16,77 @@ use twodrive_dev::{
     webdav::{UploadKind, UploadMode, WebDavBackend},
 };
 
+// Only the active oversized-body case permits an early close. Timeouts and
+// failed connects do not demonstrate rejection by the loopback gateway.
+fn early_close(error: &reqwest::Error) -> bool {
+    if error.is_connect() || error.is_timeout() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        // If the read side wins the race, Hyper sees EOF before the
+        // response headers instead of a broken pipe on the write side.
+        if cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return true;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+#[test]
+fn loopback_response_eof_is_distinct_from_connect_failure() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+            assert!(request.len() < 8192);
+        }
+        assert!(request.starts_with(b"PATCH "));
+        socket.shutdown(Shutdown::Write).unwrap();
+    });
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = || {
+        client
+            .patch(format!("http://{address}/"))
+            .send()
+            .unwrap_err()
+    };
+    let closed = send();
+    peer.join().unwrap();
+    assert!(early_close(&closed), "{closed:?}");
+    let refused = send();
+    assert!(refused.is_connect(), "{refused:?}");
+    assert!(!early_close(&refused));
+}
+
 fn data(seed: u64) -> Vec<u8> {
     let mut x = seed;
     (0..2 * 1024 * 1024)
@@ -120,25 +191,15 @@ async fn conditional_delta_full_fallback_corruption_locks_and_interruption_over_
         drop(preflight);
         // A sender already writing a rejected oversized body may observe the
         // HTTP rejection, QUIC STOP_SENDING as gateway 502, or the loopback
-        // writer's broken pipe. All must reject
-        // the mutation; check disk bytes independently below.
+        // connection closing before the response arrives. Check disk bytes
+        // independently after every rejection.
         for _ in 0..3 {
             let rejected = request("PATCH").header("If-Match", &created.entry.etag)
                 .header("Content-Type", delta::MEDIA_TYPE).body(vec![0; 6 * 1024 * 1024]).send();
             match rejected {
                 Ok(response) => assert!(matches!(response.status(), StatusCode::PAYLOAD_TOO_LARGE | StatusCode::BAD_GATEWAY)),
                 Err(error) => {
-                    // The loopback HTTP hop can also close while reqwest is
-                    // writing. Do not accept unrelated connect/timeout errors.
-                    let mut source = std::error::Error::source(&error);
-                    let mut closed = false;
-                    while let Some(cause) = source {
-                        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-                            closed |= matches!(io.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted);
-                        }
-                        source = cause.source();
-                    }
-                    assert!(closed, "unexpected oversized-upload failure: {error:?}");
+                    assert!(early_close(&error), "unexpected oversized-upload failure: {error:?}");
                 }
             }
             assert_eq!(fs::read(root.join("new.pptx")).unwrap(), current);

@@ -73,8 +73,14 @@ StatusTray::StatusTray(HWND window, flutter::BinaryMessenger* messenger) : windo
         const int top = anchor_.y < monitor.rcWork.top
             ? static_cast<int>(monitor.rcWork.top) + gap
             : static_cast<int>(monitor.rcWork.bottom) - height - gap;
-        SetWindowLongPtrW(window_, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
-        SetWindowPos(window_, HWND_TOPMOST, left, top, width, height, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        // A minimized dashboard may carry a restore-to-maximized placement.
+        // Clear both states while hidden, before calculating the popup frame.
+        constexpr LONG_PTR workspace = WS_OVERLAPPEDWINDOW | WS_MINIMIZE | WS_MAXIMIZE;
+        SetWindowLongPtrW(window_, GWL_STYLE, (style & ~workspace) | WS_POPUP);
+        SetWindowPos(window_, HWND_TOPMOST, left, top, width, height,
+                     SWP_FRAMECHANGED | SWP_NOCOPYBITS | SWP_NOACTIVATE);
+        // WM_SIZE must resize the Flutter child before the popup is exposed.
+        ShowWindow(window_, SW_SHOW);
         SetForegroundWindow(window_);
         // An already active window need not receive another WM_ACTIVATE.
         focused_ = GetForegroundWindow() == window_;
@@ -136,6 +142,9 @@ std::optional<LRESULT> StatusTray::Message(UINT message, WPARAM wparam, LPARAM l
     if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_CONTEXTMENU) Activate();
     return 0;
   }
+  // A borderless popup has no resize margins. Let Flutter draw the whole
+  // popup, bypassing the window manager's hidden-titlebar workspace insets.
+  if (panel_ && message == WM_NCCALCSIZE) return 0;
   if (message == WM_ACTIVATE) {
     Trace(LOWORD(wparam) == WA_INACTIVE ? "focus out" : "focus in");
     if (LOWORD(wparam) == WA_INACTIVE) { if (focused_) Dismiss(); focused_ = false; }

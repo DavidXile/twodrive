@@ -40,7 +40,7 @@ impl LocalStatus {
     pub fn sync_label(self) -> &'static str {
         match self.engine_state {
             FileState::Conflict => "conflict",
-            FileState::Error => "error",
+            FileState::Error | FileState::Incomplete => "error",
             FileState::Writing | FileState::Dirty | FileState::Uploading => "pending_sync",
             _ if self.pending_operations || !self.os_in_sync || self.modified_bytes != 0 => {
                 "pending_sync"
@@ -94,6 +94,15 @@ mod tests {
         }
     }
     #[test]
+    fn incomplete_writes_are_neither_synced_nor_releasable() {
+        let partial = LocalStatus {
+            engine_state: FileState::Incomplete,
+            ..clean()
+        };
+        assert_eq!(partial.sync_label(), "error");
+        assert!(!partial.releasable());
+    }
+    #[test]
     fn release_requires_both_engine_and_os_confirmation() {
         assert!(clean().releasable());
         for state in [
@@ -105,6 +114,7 @@ mod tests {
             FileState::Uploading,
             FileState::Conflict,
             FileState::Error,
+            FileState::Incomplete,
         ] {
             assert!(
                 !LocalStatus {

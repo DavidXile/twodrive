@@ -997,6 +997,7 @@ fn editable_mutation_epoch_rejects_an_older_inflight_listing() {
     fixture.hold_listing.store(false, Ordering::SeqCst);
     assert!(read.join().unwrap().is_err());
     assert!(bridge.fs.0.directories.lock().unwrap().samples.is_empty());
+    assert_eq!(bridge.fs.0.writer.as_ref().unwrap().version_changes(), 0);
     assert_eq!(root_count(&client(), &bridge), 1);
 }
 
@@ -1906,4 +1907,135 @@ fn repeated_head_metadata_queries_share_parent_listing_without_downloading() {
     assert_eq!(fixture.listings.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.metadata_reads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.downloads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn editable_observations_import_edits_from_a_downgraded_mount_before_listing() {
+    use crate::mount_write::Writer;
+    let root = tempfile::tempdir().unwrap();
+    let recovery = root.path().join("recovery");
+    let fixture = Fixture::new(b"first");
+    let backend = Backend::new(fixture.clone());
+    drop(Writer::new(backend.clone(), &recovery).unwrap());
+
+    // A clean downgrade can remove observed.json. The legacy writer then
+    // saves its own first version and exits with an edit still in the VFS.
+    let first = fixture.meta();
+    let state = crate::state::State::new(recovery.clone()).unwrap();
+    state
+        .save(
+            "observed.json",
+            &serde_json::json!({
+                (first.path.clone()): {
+                    "id": first.remote_id, "etag": first.etag, "directory": false
+                }
+            }),
+        )
+        .unwrap();
+    fixture.change(b"external edit");
+
+    // The dirty worker skips the clean reset. A new listing must not make
+    // the external version a valid baseline for the downgraded writer.
+    let writer = Writer::new(backend.clone(), &recovery).unwrap();
+    writer.observe(&fixture.meta()).unwrap();
+    let (id, mut file) = writer.spool(&first.path).unwrap();
+    file.write_all(b"legacy edit").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    drop(writer);
+    let writer = Writer::new(backend, &recovery).unwrap();
+    let error = writer.put(&id, &first.path).unwrap_err();
+    assert!(error.to_string().contains("云端版本已改变"));
+    assert_eq!(
+        std::fs::read(recovery.join(format!("{id}.content"))).unwrap(),
+        b"legacy edit"
+    );
+}
+
+#[test]
+fn editable_observations_retry_failed_persistence_without_advancing_the_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let recovery = root.path().join("recovery");
+    let fixture = Fixture::new(b"old bytes");
+    let writer = crate::mount_write::Writer::new(Backend::new(fixture.clone()), &recovery).unwrap();
+    let first = fixture.meta();
+    // Abort the real SQLite write, without changing filesystem permissions.
+    let db = rusqlite::Connection::open(recovery.join("observed.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_save BEFORE INSERT ON versions
+                      BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+    )
+    .unwrap();
+    assert!(writer.observe(&first).is_err());
+    assert!(
+        writer.observe(&first).is_err(),
+        "a failed save must be retried"
+    );
+    db.execute_batch("DROP TRIGGER fail_save").unwrap();
+    fixture.change(b"new bytes");
+    writer.observe(&fixture.meta()).unwrap();
+    let saved: (String, String) = db
+        .query_row(
+            "SELECT id, etag FROM versions WHERE path = ?1",
+            [&first.path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(saved, (first.remote_id, first.etag));
+    let (id, mut file) = writer.spool(&first.path).unwrap();
+    file.write_all(b"unsynced edit").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    drop(writer);
+
+    // A restart with a pending edit still has to reject the new cloud version.
+    let writer = crate::mount_write::Writer::new(Backend::new(fixture.clone()), &recovery).unwrap();
+    let error = writer.put(&id, &first.path).unwrap_err();
+    assert!(error.to_string().contains("云端版本已改变"));
+    assert_eq!(
+        std::fs::read(recovery.join(format!("{id}.content"))).unwrap(),
+        b"unsynced edit"
+    );
+}
+
+#[test]
+fn editable_observations_write_only_first_versions() {
+    let root = tempfile::tempdir().unwrap();
+    let recovery = root.path().join("recovery");
+    let fixture = Fixture::new(b"old bytes");
+    let writer = crate::mount_write::Writer::new(Backend::new(fixture), &recovery).unwrap();
+    let entries: Vec<_> = (0..256)
+        .map(|n| MetadataEntry::new_file(format!("id-{n}"), format!("/file-{n}"), 1, 1, "v1"))
+        .collect();
+    for entry in &entries {
+        writer.observe(entry).unwrap();
+    }
+    writer.observe_many(&entries, || true).unwrap();
+    assert_eq!(writer.version_changes(), 256);
+}
+
+#[test]
+fn editable_listing_rechecks_generation_after_saving_without_the_display_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge = Bridge::start_writable(
+        Backend::new(Fixture::new(b"contents")),
+        root.path(),
+        &root.path().join("recovery"),
+    )
+    .unwrap();
+    let fs = bridge.fs.clone();
+    let writer = fs.0.writer.as_ref().unwrap().clone();
+    *writer.before_save.lock().unwrap() = Some(Box::new(move || {
+        assert!(
+            fs.0.directories.try_lock().is_ok(),
+            "directory lock held during persistence"
+        );
+        fs.invalidate_display();
+    }));
+    assert!(bridge.fs.directory_snapshot("/").is_err());
+    let cache = bridge.fs.0.directories.lock().unwrap();
+    assert!(cache.samples.is_empty());
+    assert!(cache.pending.is_empty());
+    drop(cache);
+    assert_eq!(bridge.fs.directory_snapshot("/").unwrap().len(), 1);
 }

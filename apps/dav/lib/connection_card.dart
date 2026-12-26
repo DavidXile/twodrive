@@ -16,7 +16,9 @@ class ConnectionCard extends StatelessWidget {
     this.onSelect,
     this.onReauthenticate,
     this.onDisconnect,
+    this.onSignOut,
     this.onEdit,
+    this.onReauthorize,
     this.onDelete,
     this.onRefresh,
     this.mountSupported = false,
@@ -34,8 +36,14 @@ class ConnectionCard extends StatelessWidget {
   final String connectLabel;
   final Json? usage;
   final String? issue;
-  final VoidCallback? onSelect, onDisconnect, onEdit, onDelete, onRefresh;
+  final VoidCallback? onSelect,
+      onDisconnect,
+      onSignOut,
+      onEdit,
+      onDelete,
+      onRefresh;
   final VoidCallback? onReauthenticate;
+  final VoidCallback? onReauthorize;
   final VoidCallback? onMount, onOpenMount;
   @override
   Widget build(BuildContext context) {
@@ -113,8 +121,10 @@ class ConnectionCard extends StatelessWidget {
     );
     final managementActions = {
       '断开此连接': (Icons.link_off, online ? onDisconnect : null),
+      if (onReauthorize != null) '重新授权': (Icons.login, onReauthorize),
       '编辑': (Icons.edit_outlined, onEdit),
       '删除配置': (Icons.delete_outline, onDelete),
+      if (online) '退出登录…': (Icons.logout, onSignOut),
     };
     final title = Row(
       children: [

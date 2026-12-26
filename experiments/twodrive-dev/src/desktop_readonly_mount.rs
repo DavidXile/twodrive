@@ -118,7 +118,10 @@ pub(super) fn start(app: &App, p: &Profile, cancel: &AtomicBool) -> anyhow::Resu
         &providers::protected_paths(p)?,
     )?;
     ensure!(
-        app.cache(p, false)?["legacy_pending"].as_u64().unwrap_or(0) == 0,
+        app.cache(p, CacheRequest::Inspect)?["legacy_pending"]
+            .as_u64()
+            .unwrap_or(0)
+            == 0,
         "旧挂载缓存仍有待处理数据，请先恢复原挂载"
     );
     let mut command = Command::new(std::env::current_exe()?);
@@ -312,6 +315,37 @@ fn start_component(
     }
     Ok((component, control))
 }
+
+const MOUNT_POLL: Duration = Duration::from_millis(200);
+
+fn unmount_ready(
+    receive: &mpsc::Receiver<()>,
+    requested: &mut bool,
+    writable: bool,
+    cache: &Path,
+    recovery: &Path,
+) -> anyhow::Result<bool> {
+    if !*requested {
+        match receive.recv_timeout(MOUNT_POLL) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => *requested = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+        }
+    }
+    if writable
+        && (dirty_cache(cache)? > 0
+            || twodrive_dev::mount_write::recovery_status(recovery)?["editor_pending"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0)
+    {
+        // EOF makes recv_timeout return immediately forever. Once a stop
+        // is latched, always pace write checks independently of the pipe.
+        thread::sleep(MOUNT_POLL);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     lifecycle("worker-start");
     #[cfg(target_os = "linux")]
@@ -335,8 +369,8 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     let persistent = State::new(account_cache(app, p, &binding).join("vfs"))?;
     let recovery = account_cache(app, p, &binding).join("write-recovery");
     let legacy_dirty = dirty_cache(&persistent.dir)?;
-    if writable && legacy_dirty == 0 && recovery.join("observed.json").exists() {
-        fs::remove_file(recovery.join("observed.json"))?;
+    if writable && legacy_dirty == 0 {
+        twodrive_dev::mount_write::reset_clean_observations(&recovery)?;
     }
     #[cfg(target_os = "linux")]
     let _target = LinuxTarget::prepare(&p.mount_path)?;
@@ -405,22 +439,13 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
             )?;
             sample = Instant::now();
         }
-        match receive.recv_timeout(Duration::from_millis(200)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                unmount_requested = true;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if unmount_requested {
-            if writable
-                && (dirty_cache(&persistent.dir)? > 0
-                    || twodrive_dev::mount_write::recovery_status(&recovery)?["editor_pending"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        > 0)
-            {
-                continue;
-            }
+        if unmount_ready(
+            &receive,
+            &mut unmount_requested,
+            writable,
+            &persistent.dir,
+            &recovery,
+        )? {
             lifecycle("worker-unmount-rpc");
             let mut unmounted = control
                 .call("mount/unmount", json!({"mountPoint":p.mount_path}))
@@ -452,7 +477,7 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
             // Keep the request latched. An early Linux unmount can fail while
             // the FUSE mount is settling; waiting for another stdin command
             // would strand the parent until its stop budget expires.
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(MOUNT_POLL);
         }
     }
     drop(component);
@@ -544,7 +569,7 @@ fn account_cache(app: &App, p: &Profile, binding: &str) -> PathBuf {
 /// not closed yet. RC upload queues alone do not include those open editors.
 pub(super) fn dirty_cache(root: &Path) -> anyhow::Result<u64> {
     let meta = root.join("vfsMeta");
-    if !meta.exists() {
+    if !meta.try_exists()? {
         return Ok(0);
     }
     let mut stack = vec![meta];
@@ -598,13 +623,44 @@ fn sampled_write_status(previous: (u64, bool), reply: anyhow::Result<Value>) -> 
         Err(_) => (previous.0, previous.1, true),
     }
 }
+#[cfg(target_os = "linux")]
+fn pending_vfs_writes(mount: &Path, account: &Path) -> anyhow::Result<u64> {
+    Ok(dirty_cache(&account.join("vfs"))? + dirty_cache(&mount.join("linux-readonly/vfs"))?)
+}
+
 pub(super) fn cache_status(app: &App, p: &Profile) -> anyhow::Result<Value> {
-    let binding = app
-        .saved_session(p)
-        .and_then(|v| v["binding"].as_str().map(str::to_owned))
+    profile_cache_status(app, p, CacheRequest::Status)
+}
+
+pub(super) fn profile_cache_status(
+    app: &App,
+    p: &Profile,
+    request: CacheRequest,
+) -> anyhow::Result<Value> {
+    // A profile edit invalidates the login revision, not its unsent bytes.
+    // Inspect only the last binding for this profile, never use it to log in,
+    // mount, clear files or attribute activity to a newly connected account.
+    let session =
+        if matches!(request, CacheRequest::Inspect) && !app.online(&p.id) && p.kind != "smb" {
+            let name = format!("session-{}.json", p.id);
+            if app.state.dir.join(&name).try_exists()? {
+                let last: Value = app.state.read(&name)?;
+                (last["kind"] == p.kind).then_some(last)
+            } else {
+                None
+            }
+        } else {
+            app.saved_session(p)
+        };
+    let binding = session
+        .as_ref()
+        .and_then(|v| v["binding"].as_str())
         .unwrap_or_default();
-    let root = account_cache(app, p, &binding);
+    let root = account_cache(app, p, binding);
     let vfs = root.join("vfs");
+    #[cfg(target_os = "linux")]
+    let pending = pending_vfs_writes(&app.mount_state(p), &root)?;
+    #[cfg(windows)]
     let pending = dirty_cache(&vfs)?;
     let report: Value = fs::read(vfs.join("status.json"))
         .ok()
@@ -629,6 +685,58 @@ pub(super) fn cache_status(app: &App, p: &Profile) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disconnected_unmount_waits_for_dirty_files_and_editor_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("vfs");
+        let recovery = temp.path().join("recovery");
+        fs::create_dir_all(cache.join("vfsMeta")).unwrap();
+        fs::create_dir_all(recovery.join("editor-locks")).unwrap();
+        let dirty = cache.join("vfsMeta/edited");
+        let queue = recovery.join("editor-locks/queue.json");
+        fs::write(&dirty, br#"{"Dirty":true}"#).unwrap();
+        fs::write(
+            &queue,
+            br#"[{"id":"job1","path":"/.~lock.test#","size":4,"modified":1,
+                "visible":false,"phase":"Pending","remote":null}]"#,
+        )
+        .unwrap();
+
+        // EOF sends one last unmount and drops the only sender. Keep the
+        // reproduction bounded to three passes through the worker's gate.
+        let (sender, receive) = mpsc::channel();
+        sender.send(()).unwrap();
+        drop(sender);
+        let mut requested = false;
+        let mut check =
+            || unmount_ready(&receive, &mut requested, true, &cache, &recovery).unwrap();
+        let start = Instant::now();
+        assert!(!check());
+        fs::write(&dirty, br#"{"Dirty":false}"#).unwrap();
+        assert!(!check());
+        fs::write(&queue, b"[]").unwrap();
+        assert!(check());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= MOUNT_POLL * 2,
+            "three metadata scans in {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unmount_requires_a_request_and_keeps_it_after_the_channel_disconnects() {
+        let temp = tempfile::tempdir().unwrap();
+        let (sender, receive) = mpsc::channel();
+        let mut requested = false;
+        let mut check =
+            || unmount_ready(&receive, &mut requested, false, temp.path(), temp.path()).unwrap();
+        assert!(!check());
+        sender.send(()).unwrap();
+        assert!(check());
+        drop(sender);
+        assert!(check(), "a failed RPC must not require a second request");
+    }
+
     #[test]
     fn upload_status_distinguishes_normal_work_failed_upload_and_unavailable_probe() {
         assert_eq!(
@@ -810,8 +918,7 @@ mod tests {
 pub(super) fn ensure_native_migration(mount: &Path, binding: &str) -> anyhow::Result<()> {
     let account = twodrive_dev::mount_write::account_cache(mount, binding);
     ensure!(
-        dirty_cache(&account.join("vfs"))? == 0
-            && dirty_cache(&mount.join("linux-readonly/vfs"))? == 0,
+        pending_vfs_writes(mount, &account)? == 0,
         "旧挂载缓存仍有未上传内容，请先用原版本完成同步；迁移未开始"
     );
     let recovery = twodrive_dev::mount_write::recovery_status(&account.join("write-recovery"))?;

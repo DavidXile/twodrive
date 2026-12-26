@@ -129,14 +129,19 @@ impl Provider for NativeAccount {
     }
 }
 impl CloudBackend for NativeAccount {
-    fn is_conflict_error(&self, error: &anyhow::Error) -> bool {
-        error.to_string().contains("HTTP 412") || error.to_string().contains("Precondition Failed")
-    }
     fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
         self.verified()?.list_all()
     }
     fn list_delta(&self, cursor: Option<&str>) -> anyhow::Result<DeltaResult> {
         self.verified()?.list_delta(cursor)
+    }
+    fn list_delta_checked(
+        &self,
+        cursor: Option<&str>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<DeltaResult> {
+        check()?;
+        self.verified()?.list_delta_checked(cursor, check)
     }
     fn get_metadata(&self, id: &str) -> anyhow::Result<Option<MetadataEntry>> {
         self.verified()?.get_metadata(id)

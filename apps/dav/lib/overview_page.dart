@@ -5,6 +5,7 @@ import 'client.dart';
 import 'workspace_navigation.dart';
 import 'storage_usage.dart';
 import 'dashboard_metrics.dart';
+import 'workspace_style.dart';
 
 class OverviewPage extends StatefulWidget {
   const OverviewPage({
@@ -94,8 +95,7 @@ class _OverviewPageState extends State<OverviewPage> {
         ? tr('正在同步')
         : tr('当前无传输活动');
     final active = activity;
-    return ListView(
-      key: const ValueKey('sync-overview'),
+    final overviewHeader = SliverList.list(
       children: [
         LayoutBuilder(
           builder: (context, constraints) {
@@ -186,6 +186,7 @@ class _OverviewPageState extends State<OverviewPage> {
               height: 236,
             );
             final rates = Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(
                   child: speedCard(
@@ -208,18 +209,28 @@ class _OverviewPageState extends State<OverviewPage> {
                 ),
               ],
             );
-            if (constraints.maxWidth >= fourColumnWidth) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(child: status),
-                  const SizedBox(width: 12),
-                  Expanded(child: rates),
-                ],
+            if (fitsScaledWidth(
+              context,
+              constraints.maxWidth,
+              fourColumnWidth,
+            )) {
+              return IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: status),
+                    const SizedBox(width: 12),
+                    Expanded(child: rates),
+                  ],
+                ),
               );
             }
             return Column(
-              children: [status, const SizedBox(height: 12), rates],
+              children: [
+                status,
+                const SizedBox(height: 12),
+                IntrinsicHeight(child: rates),
+              ],
             );
           },
         ),
@@ -264,9 +275,12 @@ class _OverviewPageState extends State<OverviewPage> {
                   ),
                 ],
               ),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
+              padding: const EdgeInsets.symmetric(
+                horizontal: managementInset,
+                vertical: 3,
+              ),
             );
-            return constraints.maxWidth >= 760
+            return fitsScaledWidth(context, constraints.maxWidth, 760)
                 ? Row(
                     children: [
                       Expanded(child: control),
@@ -284,113 +298,161 @@ class _OverviewPageState extends State<OverviewPage> {
           tr('我的云盘 {arg0}', [c.profiles.length]),
           tr('管理连接'),
           () => go(WorkspacePage.connections),
+          actionInset: managementInset,
         ),
         LayoutBuilder(
           builder: (context, constraints) {
-            final columns = constraints.maxWidth >= fourColumnWidth
+            final profiles = c.profiles;
+            if (profiles.isEmpty) {
+              return panel(Text(tr('添加存储账号或已配对设备，即可开始使用。')));
+            }
+            final columns =
+                fitsScaledWidth(context, constraints.maxWidth, fourColumnWidth)
                 ? 4
-                : constraints.maxWidth >= 540
+                : fitsScaledWidth(context, constraints.maxWidth, 540)
                 ? 2
                 : 1;
-            return Wrap(
-              spacing: 12,
-              runSpacing: 12,
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                for (final profile in c.profiles)
-                  SizedBox(
-                    width:
-                        (constraints.maxWidth - 12 * (columns - 1)) / columns,
-                    child: accountCard(profile),
-                  ),
-                if (c.profiles.isEmpty) panel(Text(tr('添加存储账号或已配对设备，即可开始使用。'))),
+                for (
+                  var start = 0;
+                  start < profiles.length;
+                  start += columns
+                ) ...[
+                  if (start > 0) const SizedBox(height: 12),
+                  if (columns == 1)
+                    accountCard(profiles[start])
+                  else
+                    IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (var column = 0; column < columns; column++) ...[
+                            if (column > 0) const SizedBox(width: 12),
+                            Expanded(
+                              child: start + column < profiles.length
+                                  ? accountCard(
+                                      profiles[start + column],
+                                      alignFooter: true,
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
               ],
             );
           },
         ),
         const SizedBox(height: 14),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final transfers = panel(
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  section(
-                    tr('传输概览'),
-                    tr('查看全部'),
-                    () => go(WorkspacePage.transfers),
-                  ),
-                  if (active.isEmpty)
-                    Padding(
-                      padding: EdgeInsets.symmetric(vertical: 18),
-                      child: Text(tr('当前无传输活动'), style: muted),
-                    ),
-                  for (final item in active.take(3)) transferRow(item),
-                ],
+      ],
+    );
+    final previews = SliverLayoutBuilder(
+      builder: (context, constraints) {
+        final sideBySide = fitsScaledWidth(
+          context,
+          constraints.crossAxisExtent,
+          fourColumnWidth,
+        );
+        // Leave room for the footer's button row and its vertical padding.
+        final double? minHeight = sideBySide
+            ? (constraints.viewportMainAxisExtent -
+                      constraints.precedingScrollExtent -
+                      82)
+                  .clamp(0.0, 224.0)
+            : null;
+        final transfers = panel(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              section(
+                tr('传输概览'),
+                tr('查看全部'),
+                () => go(WorkspacePage.transfers),
               ),
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-            );
-            final backup = panel(
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  section(
-                    tr('备份概览'),
-                    tr('管理备份'),
-                    () => go(WorkspacePage.backup),
+              if (active.isEmpty)
+                Padding(
+                  padding: EdgeInsets.symmetric(vertical: 18),
+                  child: Text(tr('当前无传输活动'), style: muted),
+                ),
+              for (final item in active.take(3)) transferRow(item),
+            ],
+          ),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+          height: minHeight,
+        );
+        final backup = panel(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              section(tr('备份概览'), tr('管理备份'), () => go(WorkspacePage.backup)),
+              ...backupRows(),
+            ],
+          ),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+          height: minHeight,
+        );
+        return SliverToBoxAdapter(
+          child: sideBySide
+              ? IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: transfers),
+                      const SizedBox(width: 12),
+                      Expanded(child: backup),
+                    ],
                   ),
-                  ...backupRows(),
-                ],
-              ),
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-            );
-            return constraints.maxWidth >= fourColumnWidth
-                ? IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: transfers),
-                        const SizedBox(width: 12),
-                        Expanded(child: backup),
-                      ],
-                    ),
-                  )
-                : Column(
-                    children: [transfers, const SizedBox(height: 12), backup],
-                  );
-          },
+                )
+              : Column(
+                  children: [transfers, const SizedBox(height: 12), backup],
+                ),
+        );
+      },
+    );
+    return CustomScrollView(
+      key: const ValueKey('sync-overview'),
+      slivers: [
+        overviewHeader,
+        previews,
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 26, bottom: 8),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                TextButton.icon(
+                  onPressed: () => go(WorkspacePage.settings),
+                  icon: const Icon(Icons.tune, size: 18),
+                  label: Text(tr('缓存与排除规则')),
+                ),
+                TextButton.icon(
+                  onPressed: () => go(WorkspacePage.backup),
+                  icon: const Icon(Icons.backup_outlined, size: 18),
+                  label: Text(tr('备份与上传来源')),
+                ),
+                Text(
+                  tr('已连接 {arg0} / {arg1} · 当前账户缓存 {arg2}', [
+                    c.connectedProfiles.length,
+                    c.profiles.length,
+                    size((c.status['cache']?['bytes'] as num?) ?? 0),
+                  ]),
+                  style: muted,
+                ),
+              ],
+            ),
+          ),
         ),
-        const SizedBox(height: 14),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 12,
-          runSpacing: 8,
-          children: [
-            TextButton.icon(
-              onPressed: () => go(WorkspacePage.settings),
-              icon: const Icon(Icons.tune, size: 18),
-              label: Text(tr('缓存与排除规则')),
-            ),
-            TextButton.icon(
-              onPressed: () => go(WorkspacePage.backup),
-              icon: const Icon(Icons.backup_outlined, size: 18),
-              label: Text(tr('备份与上传来源')),
-            ),
-            Text(
-              tr('已连接 {arg0} / {arg1} · 当前账户缓存 {arg2}', [
-                c.connectedProfiles.length,
-                c.profiles.length,
-                size((c.status['cache']?['bytes'] as num?) ?? 0),
-              ]),
-              style: muted,
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
       ],
     );
   }
 
   static const double fourColumnWidth = 960;
+  static const double managementInset = 16;
   static const blue = Color(0xff2472df);
   static const heading = TextStyle(fontSize: 16, fontWeight: FontWeight.w600);
   static const muted = TextStyle(fontSize: 12, color: Color(0xff778295));
@@ -417,11 +479,19 @@ class _OverviewPageState extends State<OverviewPage> {
       Text(value, style: heading),
     ],
   );
-  Widget section(String label, String action, VoidCallback tap) => Row(
-    children: [
-      Expanded(child: Text(label, style: heading)),
-      TextButton(onPressed: tap, child: Text('$action ›')),
-    ],
+  Widget section(
+    String label,
+    String action,
+    VoidCallback tap, {
+    double actionInset = 0,
+  }) => Padding(
+    padding: EdgeInsets.only(right: actionInset),
+    child: Row(
+      children: [
+        Expanded(child: Text(label, style: heading)),
+        TextButton(onPressed: tap, child: Text('$action ›')),
+      ],
+    ),
   );
   Widget speedCard(
     String label,
@@ -467,7 +537,7 @@ class _OverviewPageState extends State<OverviewPage> {
     height: 236,
   );
 
-  Widget accountCard(Json profile) {
+  Widget accountCard(Json profile, {bool alignFooter = false}) {
     final id = profile['id'] as String;
     final mount = c.mountForProfile(id);
     final online = c.isProfileConnected(id);
@@ -562,7 +632,8 @@ class _OverviewPageState extends State<OverviewPage> {
                 backgroundColor: const Color(0xffe7ecfb),
               ),
             ),
-          if (quota?['stale'] == true) Text(tr('更新未完成，显示上次结果'), style: muted),
+          if (quota?['stale'] == true) Text(tr('容量刷新未完成，显示上次结果'), style: muted),
+          if (alignFooter) const Spacer(),
           const SizedBox(height: 6),
           Row(
             key: ValueKey('overview-account-$id'),

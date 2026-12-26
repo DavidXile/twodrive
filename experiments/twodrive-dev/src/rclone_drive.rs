@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -117,6 +118,13 @@ fn password(state: &State) -> anyhow::Result<String> {
     .context("无法读取本机加密密钥，请重新登录")
 }
 
+fn https_proxy_for_icloud(route: &str) -> Option<OsString> {
+    (route == "system")
+        .then(|| std::env::var_os("TWODRIVE_ICLOUD_HTTPS_PROXY"))
+        .flatten()
+        .filter(|value| !value.is_empty())
+}
+
 fn command(exe: &Path, state: &State, pass: &str, route: &str) -> Command {
     let mut command = Command::new(exe);
     // Prevent ambient remotes/endpoint overrides from replacing this account.
@@ -140,6 +148,10 @@ fn command(exe: &Path, state: &State, pass: &str, route: &str) -> Command {
         ] {
             command.env_remove(key);
         }
+    } else if let Some(proxy) = https_proxy_for_icloud(route) {
+        // The component and its workers share the override. Other providers
+        // and the desktop process keep their existing network configuration.
+        command.env("HTTPS_PROXY", proxy).env_remove("https_proxy");
     }
     command
         .env("RCLONE_CONFIG_PASS", pass)
@@ -172,6 +184,10 @@ struct RemoteError {
     code: i32,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("iCloud 授权已失效，请重新授权")]
+pub struct ReauthorizationRequired;
+
 /// Bound output/latency, stream at most 64 KiB per chunk, and reap on cancellation.
 fn stream(
     mut cmd: Command,
@@ -188,10 +204,26 @@ fn stream(
     let mut child = OwnedChild(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("无法启动网盘访问组件")?,
     );
+    let mut stderr = child
+        .0
+        .stderr
+        .take()
+        .context("missing component diagnostics pipe")?;
+    let diagnostics = thread::spawn(move || {
+        // Read a bounded prefix for classification, then drain the pipe. No
+        // component diagnostic text goes to logs or IPC.
+        let mut prefix = Vec::new();
+        let _ = (&mut stderr).take(8192).read_to_end(&mut prefix);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        prefix.split(|&byte| byte == b'\n').any(|line| {
+            line.trim_ascii_end()
+                .ends_with(b": trust token expired, please reauth")
+        })
+    });
     let mut stdout = child.0.stdout.take().context("missing component pipe")?;
     let (send, receive) = mpsc::sync_channel(2);
     let reader = thread::spawn(move || {
@@ -211,7 +243,7 @@ fn stream(
             }
         }
     });
-    let result = (|| -> anyhow::Result<u64> {
+    let result = (|| {
         let start = Instant::now();
         let budget = Duration::from_secs(if limit == u64::MAX {
             7200
@@ -247,14 +279,7 @@ fn stream(
             progress(done)?;
             thread::sleep(Duration::from_millis(25));
         };
-        ensure!(
-            status.success(),
-            RemoteError {
-                code: status.code().unwrap_or(-1)
-            }
-        );
-        progress(done)?;
-        Ok(done)
+        Ok((done, status))
     })();
     if result.is_err() {
         let _ = child.0.kill();
@@ -262,7 +287,15 @@ fn stream(
     drop(receive);
     let _ = child.0.wait();
     let _ = reader.join();
-    result
+    let reauthorize = diagnostics.join().unwrap_or(false);
+    let (done, status) = result?;
+    let code = status.code().unwrap_or(-1);
+    if code == 1 && reauthorize {
+        return Err(ReauthorizationRequired.into());
+    }
+    ensure!(status.success(), RemoteError { code });
+    progress(done)?;
+    Ok(done)
 }
 
 fn json_command(
@@ -353,10 +386,11 @@ fn check_config(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .context("缺少 Apple 账号，请完成登录")?;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(account.trim().to_lowercase().as_bytes())
-    ))
+    Ok(icloud_identity(account))
+}
+
+fn icloud_identity(account: &str) -> String {
+    format!("{:x}", Sha256::digest(account.trim().to_lowercase()))
 }
 
 pub struct RcloneDrive {
@@ -1092,6 +1126,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn component_exit_one_only_requests_authorization_for_the_known_diagnostic() {
+        for (diagnostic, code, expected) in [
+            (": trust token expired, please reauth", "1", true),
+            (": trust token expired, please reauth", "5", false),
+            (": connection timed out", "1", false),
+        ] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"printf '%s\n' "CRITICAL: synthetic-private-value$1" >&2; exit "$2""#,
+                "fixture",
+                diagnostic,
+                code,
+            ]);
+            let error = stream(
+                cmd,
+                &mut std::io::sink(),
+                |_| Ok(()),
+                JSON_LIMIT as u64,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert_eq!(error.is::<ReauthorizationRequired>(), expected);
+            assert!(!error.to_string().contains("synthetic-private-value"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn initial_root_discards_partial_json_before_retrying_component() {
         let temp = tempfile::tempdir().unwrap();
         let state = State::new(temp.path().join("private")).unwrap();
@@ -1691,3 +1754,48 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "rclone_drive/rename_tests.rs"]
 mod rename_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "mount"))]
+#[test]
+fn icloud_snapshot_with_long_identity_hydrates_short_path() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, mut backend) = tests::fixture();
+    backend.binding = format!("icloud:{}:{}", "a".repeat(64), random_secret());
+    backend.state.save(
+        MANIFEST,
+        &Auth {
+            kind: "icloud".into(),
+            binding: backend.binding.clone(),
+            ready: true,
+        },
+    )?;
+    twodrive_core::private_file::write_secret(
+        &backend.state.dir.join(CONFIG),
+        &[HEADER, b"\nSYNTHETIC FIXTURE"].concat(),
+    )?;
+    let exe = root.path().join("synthetic-component");
+    fs::write(
+        &exe,
+        r#"#!/usr/bin/python3
+import sys
+if 'lsjson' in sys.argv:
+    print('[{"Name":"a","Path":"a","ID":"1","Size":1,"IsDir":false,"ModTime":"2026-11-26T00:00:00Z"}]')
+elif 'cat' in sys.argv:
+    sys.stdout.write("x")
+else:
+    sys.exit(1)
+"#,
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    backend.exe = exe;
+    let db = twodrive_core::Database::new(root.path().join("review.sqlite3"));
+    db.init()?;
+    let generation = db.begin_directory_refresh("/")?;
+    let entries = backend.directory_metadata("/")?;
+    assert!(db.reconcile_directory_metadata("/", &entries, generation)?);
+    let record = db.get_by_path("/a")?.unwrap();
+    assert!(record.metadata.remote_id.len() > 255);
+    let cache = twodrive_fs::hydrate_record(&db, &root.path().join("cache"), &backend, &record)?;
+    assert_eq!(fs::read(cache)?, b"x");
+    Ok(())
+}

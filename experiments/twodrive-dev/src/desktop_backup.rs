@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use twodrive_dev::{
     model::{CloudBackend, MetadataEntry},
@@ -30,7 +30,15 @@ pub struct Folder {
 struct Record {
     hash: String,
     etag: Option<String>,
+    // Original-path receipts carry both tokens. Snapshot providers can
+    // legitimately rotate both on each successful save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_id: Option<String>,
     intent: Option<String>,
+    // A failed preflight invalidates the displayed confirmation, but does
+    // not authorize recovery as if an upload had actually been sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_recheck: bool,
     #[serde(default)]
     fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,24 +53,233 @@ struct VersionIntent {
 }
 impl Record {
     fn is_confirmed(&self) -> bool {
-        !self.hash.is_empty() && self.intent.is_none()
+        !self.hash.is_empty() && self.intent.is_none() && !self.needs_recheck
     }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Manifest {
     binding: String,
     files: BTreeMap<String, Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directories: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retained_versions: BTreeMap<String, Record>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained_originals: BTreeMap<String, Record>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent: Vec<String>,
 }
 impl Manifest {
+    // Only the active strategy contributes fingerprints, ETags and confirmation
+    // counts. Older manifests can mix both strategies in the same files map.
+    fn select_strategy(&mut self, versioned: bool) -> anyhow::Result<()> {
+        if !versioned {
+            ensure!(
+                self.files
+                    .values()
+                    .chain(self.retained_versions.values())
+                    .all(|r| r.version_intent.is_none()),
+                "旧版本备份仍有未确认操作，请选择版本模式先恢复"
+            );
+            if self.retained_originals.is_empty()
+                && self.files.values().all(|r| r.version_path.is_none())
+            {
+                return Ok(());
+            }
+        }
+        for (path, mut record) in std::mem::take(&mut self.files) {
+            if record.version_path.is_some() {
+                // A legacy version confirmation could overwrite the original
+                // ETag while leaving its unresolved intent on this same row.
+                // Keep the intent, never borrow the independent copy's ETag.
+                if let Some(intent) = record.intent.take() {
+                    let original = self.retained_originals.entry(path.clone()).or_default();
+                    ensure!(
+                        original.intent.as_ref().is_none_or(|old| old == &intent),
+                        "原路径备份有不同代次的未确认操作，已保留原清单"
+                    );
+                    original.intent = Some(intent);
+                }
+                self.retained_versions.insert(path, record);
+                continue;
+            }
+            // Before the first version was confirmed the older worker could
+            // attach its pending intent directly to an original-path baseline.
+            if let Some(intent) = record.version_intent.take() {
+                self.retained_versions
+                    .entry(path.clone())
+                    .or_default()
+                    .version_intent = Some(intent);
+            }
+            if !record.hash.is_empty() || record.etag.is_some() || record.intent.is_some() {
+                self.retained_originals.insert(path, record);
+            }
+        }
+        self.files = if versioned {
+            std::mem::take(&mut self.retained_versions)
+        } else {
+            std::mem::take(&mut self.retained_originals)
+        };
+        Ok(())
+    }
+
     fn confirmed_files(&self) -> usize {
         self.files
             .values()
             .filter(|record| record.is_confirmed())
             .count()
+    }
+
+    fn initialize_directories(&mut self) {
+        self.directories.get_or_insert_with(|| {
+            let mut directories = BTreeSet::new();
+            for (path, record) in &self.files {
+                if !record.is_confirmed() {
+                    continue;
+                }
+                let mut child = path.as_str();
+                while let Some((directory, _)) = child.rsplit_once('/') {
+                    if directory.is_empty() || !directories.insert(directory.to_owned()) {
+                        break;
+                    }
+                    child = directory;
+                }
+            }
+            directories
+        });
+    }
+
+    fn remember_directories(&mut self, visited: BTreeSet<String>, completed: bool) -> bool {
+        let Some(directories) = &mut self.directories else {
+            return false;
+        };
+        if completed {
+            if *directories == visited {
+                return false;
+            }
+            *directories = visited;
+            return true;
+        }
+        let previous_count = directories.len();
+        directories.extend(visited);
+        directories.len() != previous_count
+    }
+}
+
+const DIRECTORY_RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const DIRECTORY_RECHECKS_PER_ROUND: usize = 8;
+const DIRECTORY_CHECKS_FILE: &str = "directory-checks.json";
+
+fn epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn directory_recheck_deadline() -> u64 {
+    epoch_seconds() + DIRECTORY_RECHECK_INTERVAL.as_secs()
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct DirectoryChecks {
+    binding: String,
+    due: BTreeMap<String, u64>,
+}
+
+impl DirectoryChecks {
+    fn load(state: &State, manifest: &Manifest) -> anyhow::Result<Self> {
+        let mut checks = state
+            .read::<Self>(DIRECTORY_CHECKS_FILE)
+            .ok()
+            .filter(|checks| checks.binding == manifest.binding)
+            .unwrap_or_else(|| Self {
+                binding: manifest.binding.clone(),
+                ..Default::default()
+            });
+        let previous_count = checks.due.len();
+        let deadline = directory_recheck_deadline();
+        for path in manifest.directories.iter().flatten() {
+            // Older confirmations have no timestamp. Give them one recheck
+            // interval, then let the round budget spread out the migration.
+            checks.due.entry(path.clone()).or_insert(deadline);
+        }
+        if checks.due.len() != previous_count {
+            state.save(DIRECTORY_CHECKS_FILE, &checks)?;
+        }
+        Ok(checks)
+    }
+
+    fn due_paths(&self, now: u64) -> BTreeSet<&str> {
+        let mut due: Vec<_> = self
+            .due
+            .iter()
+            .filter_map(|(path, &deadline)| (deadline <= now).then_some((deadline, path.as_str())))
+            .collect();
+        due.sort_unstable();
+        due.into_iter()
+            .take(DIRECTORY_RECHECKS_PER_ROUND)
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    fn save_round(
+        &mut self,
+        state: &State,
+        manifest: &Manifest,
+        checked: BTreeMap<String, u64>,
+    ) -> anyhow::Result<()> {
+        let Some(directories) = &manifest.directories else {
+            return Ok(());
+        };
+        let previous_count = self.due.len();
+        self.due.retain(|path, _| directories.contains(path));
+        let mut changed = self.due.len() != previous_count;
+        for (path, deadline) in checked {
+            if directories.contains(&path) {
+                changed |= self.due.insert(path, deadline) != Some(deadline);
+            }
+        }
+        if changed {
+            state.save(DIRECTORY_CHECKS_FILE, self)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct BackupFailure {
+    binding: String,
+    message: String,
+}
+
+fn last_error(state: &State, binding: &str) -> Option<String> {
+    state
+        .read::<BackupFailure>("last-error.json")
+        .ok()
+        .filter(|failure| failure.binding == binding)
+        .map(|failure| failure.message)
+}
+
+struct ScanProgress {
+    directories: usize,
+    entries: usize,
+    reported: Instant,
+}
+
+impl ScanProgress {
+    fn update(&self, status: &mut Value) {
+        status["scanned_directories"] = json!(self.directories);
+        status["scanned_entries"] = json!(self.entries);
+    }
+
+    fn publish(&mut self, state: &State, status: &mut Value, force: bool) -> anyhow::Result<()> {
+        if force || self.reported.elapsed() >= Duration::from_millis(500) {
+            self.update(status);
+            state.save("report.json", status)?;
+            self.reported = Instant::now();
+        }
+        Ok(())
     }
 }
 fn directory(state: &State, p: &Profile) -> anyhow::Result<State> {
@@ -100,10 +317,13 @@ pub fn reset_report(state: &State, p: &Profile, binding: Option<&str>) -> anyhow
         .as_ref()
         .map(Manifest::confirmed_files)
         .unwrap_or(0);
+    let previous_error = binding
+        .filter(|_| count > 0)
+        .and_then(|id| last_error(&s, id));
     s.save(
         "report.json",
         &json!({"state":if count == 0 { "idle" } else { "starting" },"active":[],"recent":recent,"folders":count,
-            "completed_scan":false,"confirmed_files":confirmed_files}),
+            "completed_scan":false,"confirmed_files":confirmed_files,"last_error":previous_error}),
     )
 }
 
@@ -328,16 +548,13 @@ fn snapshot(source: &Path, target: &Path, paused: &Path) -> anyhow::Result<Strin
 fn ensure_directory(
     backend: &Backend,
     path: &str,
-    mut checked: Option<&mut BTreeSet<String>>,
+    checked: &mut BTreeMap<String, u64>,
 ) -> anyhow::Result<()> {
     let mut current = String::new();
     for part in path.trim_matches('/').split('/') {
         current.push('/');
         current.push_str(part);
-        if checked
-            .as_ref()
-            .is_some_and(|paths| paths.contains(&current))
-        {
+        if checked.contains_key(&current) {
             continue;
         }
         match backend.get_metadata_by_path(&current)? {
@@ -346,12 +563,71 @@ fn ensure_directory(
                 backend.create_folder(&current)?;
             }
         }
-        if let Some(paths) = &mut checked {
-            paths.insert(current.clone());
-        }
+        checked.insert(current.clone(), directory_recheck_deadline());
     }
     Ok(())
 }
+fn verify_backup_bytes(
+    backend: &Backend,
+    entry: &MetadataEntry,
+    expected_hash: &str,
+    paused: &Path,
+) -> anyhow::Result<()> {
+    ensure!(!expected_hash.is_empty(), "原备份缺少摘要，未覆盖");
+    let mut digest = HashWriter(Sha256::new());
+    let size = backend.download_to(&entry.remote_id, &mut digest, &mut |_| {
+        ensure!(!paused.exists(), "同步已暂停");
+        Ok(())
+    })?;
+    ensure!(
+        size == entry.size && format!("{:x}", digest.0.finalize()) == expected_hash,
+        "远端版本发生冲突，未覆盖；请检查备份目标"
+    );
+    let current = backend.entry(&entry.path)?;
+    ensure!(
+        !current.is_dir
+            && current.path == entry.path
+            && current.remote_id == entry.remote_id
+            && current.etag == entry.etag
+            && current.size == entry.size,
+        "核对期间备份目标已改变，未覆盖"
+    );
+    Ok(())
+}
+
+fn check_backup_target(
+    backend: &Backend,
+    dest: &str,
+    record: &mut Record,
+    current: Option<&MetadataEntry>,
+    paused: &Path,
+) -> anyhow::Result<()> {
+    let Some(current) = current else {
+        ensure!(
+            record.remote_id.is_none() && record.etag.is_none(),
+            "远端文件已移除，未重新创建"
+        );
+        return Ok(());
+    };
+    ensure!(
+        !current.is_dir
+            && current.path == dest
+            && !current.remote_id.is_empty()
+            && !current.etag.is_empty()
+            && record.etag.as_ref() == Some(&current.etag),
+        "远端版本发生冲突，未覆盖；请检查备份目标"
+    );
+    if let Some(id) = &record.remote_id {
+        ensure!(id == &current.remote_id, "备份目标身份已改变，未覆盖");
+    } else {
+        // Older manifests stored only the ETag. Upgrade lazily on the first
+        // write and verify the previously confirmed bytes, never the new ones.
+        verify_backup_bytes(backend, current, &record.hash, paused)?;
+        record.remote_id = Some(current.remote_id.clone());
+    }
+    Ok(())
+}
+
 fn reconcile_intent(
     backend: &Backend,
     dest: &str,
@@ -363,22 +639,30 @@ fn reconcile_intent(
         // same-content foreign object is not an acknowledgement of our write.
         return Ok(());
     }
-    if let Some(intent) = &record.intent {
+    if let Some(intent) = record.intent.clone() {
         // The previous process may have died after the provider committed upload.
-        if let Some(meta) = backend.get_metadata_by_path(dest)?
+        let current = backend.get_metadata_by_path(dest)?;
+        if let Some(meta) = &current
             && Some(&meta.etag) != record.etag.as_ref()
         {
-            let mut digest = HashWriter(Sha256::new());
-            backend.download_path_to(dest, &mut digest, &mut |_| {
-                ensure!(!paused.exists(), "同步已暂停");
-                Ok(())
-            })?;
+            // A legacy intent can predate a rejected preflight. Even after a
+            // successful preflight, a racing create could own these same bytes.
+            // Only the original session/journal may acknowledge a first create.
             ensure!(
-                &format!("{:x}", digest.0.finalize()) == intent,
+                record.etag.is_some()
+                    && backend.capabilities().conditional_upload
+                    && !meta.is_dir
+                    && meta.path == dest
+                    && !meta.etag.is_empty()
+                    && !meta.remote_id.is_empty()
+                    && record.remote_id.as_ref() == Some(&meta.remote_id),
                 "远端版本发生冲突，未覆盖；请检查备份目标"
             );
-            record.hash = intent.clone();
-            record.etag = Some(meta.etag);
+            verify_backup_bytes(backend, meta, &intent, paused)?;
+            record.hash = intent;
+            record.etag = Some(meta.etag.clone());
+        } else {
+            check_backup_target(backend, dest, record, current.as_ref(), paused)?;
         }
         record.intent = None;
     }
@@ -439,6 +723,32 @@ fn confirm_version(record: &mut Record, entry: &MetadataEntry) {
     record.etag = Some(entry.etag.clone());
 }
 
+fn confirm_original(
+    record: &mut Record,
+    dest: &str,
+    hash: String,
+    entry: MetadataEntry,
+    conditional: bool,
+) -> anyhow::Result<()> {
+    ensure!(
+        !entry.is_dir
+            && entry.path == dest
+            && !entry.remote_id.is_empty()
+            && !entry.etag.is_empty()
+            && (!conditional
+                || record
+                    .remote_id
+                    .as_ref()
+                    .is_none_or(|id| id == &entry.remote_id)),
+        "备份回执与目标不符，未确认"
+    );
+    record.hash = hash;
+    record.etag = Some(entry.etag);
+    record.remote_id = Some(entry.remote_id);
+    record.intent = None;
+    Ok(())
+}
+
 fn save_version(
     backend: &Backend,
     state: &State,
@@ -481,7 +791,10 @@ fn resume_matching_create(
     source_hash: &str,
     resume: impl FnOnce() -> anyhow::Result<Option<twodrive_dev::model::MetadataEntry>>,
 ) -> anyhow::Result<Option<twodrive_dev::model::MetadataEntry>> {
-    if record.etag.is_none() && record.intent.as_deref() == Some(source_hash) {
+    if record.etag.is_none()
+        && record.remote_id.is_none()
+        && record.intent.as_deref() == Some(source_hash)
+    {
         resume()
     } else {
         Ok(None)
@@ -494,11 +807,30 @@ pub fn run(
     binding: String,
     protected: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
+    run_scans(
+        state,
+        p,
+        backend,
+        binding,
+        protected,
+        Some(Duration::from_secs(10)),
+    )
+}
+
+fn run_scans(
+    state: &State,
+    p: &Profile,
+    backend: Backend,
+    binding: String,
+    protected: Vec<PathBuf>,
+    interval: Option<Duration>,
+) -> anyhow::Result<()> {
     ensure!(backend.backup_supported(), "此连接不支持安全的文件夹备份");
     let s = directory(state, p)?;
     let _lock = s.run_lock()?;
     let paused = state.dir.join("paused");
     let versioned = p.option("backup_strategy") == "versioned" && backend.versioned_backup();
+    let incremental = p.kind == "onedrive" && !versioned;
     ensure!(
         versioned || backend.backup_replace_supported(),
         "此连接只支持显式的版本备份"
@@ -513,32 +845,33 @@ pub fn run(
         "备份记录属于另一个服务器，不能重用"
     );
     manifest.binding = binding;
-    if !versioned {
-        ensure!(
-            manifest.files.values().all(|r| r.version_intent.is_none()),
-            "旧版本备份仍有未确认操作，请选择版本模式先恢复"
-        );
-        let paths: Vec<_> = manifest
-            .files
-            .iter()
-            .filter(|(_, r)| r.version_path.is_some())
-            .map(|(p, _)| p.clone())
-            .collect();
-        for path in paths {
-            manifest
-                .retained_versions
-                .insert(path.clone(), manifest.files.remove(&path).unwrap());
-        }
-        s.save("manifest.json", &manifest)?;
+    manifest.select_strategy(versioned)?;
+    if incremental {
+        manifest.initialize_directories();
     }
+    s.save("manifest.json", &manifest)?;
     let mut recent = restore_recent(&s, &manifest, &folders(state, p)?);
     manifest.recent = recent_paths(&recent);
     let mut confirmed_files = manifest.confirmed_files();
     let mut scanned = false;
+    let mut previous_error = last_error(&s, &manifest.binding);
+    let mut directory_checks = if incremental {
+        DirectoryChecks::load(&s, &manifest)?
+    } else {
+        DirectoryChecks::default()
+    };
     loop {
         let mut selected = folders(state, p)?;
         let count = selected.iter().filter(|f| f.enabled).count();
-        let mut status = json!({"state":"scanning","active":[],"recent":recent,"folders":count,"completed_scan":scanned,"confirmed_files":confirmed_files});
+        let mut status = json!({"state":"scanning","active":[],"recent":recent,"folders":count,"completed_scan":scanned,"confirmed_files":confirmed_files,"last_error":previous_error});
+        let mut scan = ScanProgress {
+            directories: 0,
+            entries: 0,
+            reported: Instant::now(),
+        };
+        let mut visited = BTreeSet::new();
+        let mut checked_directories = BTreeMap::new();
+        let rechecks = directory_checks.due_paths(epoch_seconds());
         let result = (|| -> anyhow::Result<()> {
             if paused.exists() {
                 status["state"] = json!("paused");
@@ -559,9 +892,7 @@ pub fn run(
                 f.enabled && !is_excluded(&twodrive_dev::sync_policy::backup_path_key(&f.local))
             });
             validate(&selected, p, state, &protected)?;
-            s.save("report.json", &status)?;
-            let mut seen = 0;
-            let mut checked_version_directories = BTreeSet::new();
+            scan.publish(&s, &mut status, true)?;
             for folder in selected.iter().filter(|f| f.enabled) {
                 let root = folder.local.canonicalize()?;
                 if is_excluded(&root) {
@@ -570,8 +901,22 @@ pub fn run(
                 let mut queue = vec![(root.clone(), folder.remote.clone())];
                 while let Some((local, remote)) = queue.pop() {
                     ensure!(!paused.exists(), "同步已暂停");
+                    scan.publish(&s, &mut status, false)?;
                     if !versioned {
-                        ensure_directory(&backend, &remote, None)?;
+                        let already_known = incremental
+                            && manifest
+                                .directories
+                                .as_ref()
+                                .is_some_and(|dirs| dirs.contains(&remote));
+                        let recheck = already_known
+                            && rechecks.contains(remote.as_str())
+                            && !checked_directories.contains_key(&remote);
+                        if !already_known || recheck {
+                            ensure_directory(&backend, &remote, &mut checked_directories)?;
+                        }
+                        if incremental {
+                            visited.insert(remote.clone());
+                        }
                     }
                     let mut has_content = false;
                     for item in fs::read_dir(&local)? {
@@ -580,8 +925,12 @@ pub fn run(
                         if kind.is_symlink() || is_link(&fs::symlink_metadata(item.path())?) {
                             continue;
                         }
-                        seen += 1;
-                        ensure!(seen <= 100_000, "单轮备份超过 100000 项，请缩小备份范围");
+                        scan.entries += 1;
+                        ensure!(
+                            scan.entries <= 100_000,
+                            "单轮备份超过 100000 项，请缩小备份范围"
+                        );
+                        scan.publish(&s, &mut status, false)?;
                         let name = item
                             .file_name()
                             .into_string()
@@ -612,17 +961,16 @@ pub fn run(
                         let fingerprint = format!("{}:{:?}", info.len(), info.modified()?);
                         if manifest.files.get(&dest).is_some_and(|r| {
                             r.fingerprint == fingerprint
+                                && !r.needs_recheck
                                 && r.intent.is_none()
                                 && r.version_intent.is_none()
                         }) {
                             continue;
                         }
-                        if versioned {
-                            ensure_directory(
-                                &backend,
-                                &remote,
-                                Some(&mut checked_version_directories),
-                            )?;
+                        if versioned || incremental {
+                            // The saved directory list only skips checks during traversal.
+                            // Writes still require fresh confirmation within this round.
+                            ensure_directory(&backend, &remote, &mut checked_directories)?;
                         }
                         let spool = s.dir.join("snapshot");
                         let hash = snapshot(&source, &spool, &paused)?;
@@ -630,6 +978,7 @@ pub fn run(
                         let mut was_confirmed = record.is_confirmed();
                         let report_path = s.dir.clone();
                         let pause_path = paused.clone();
+                        scan.update(&mut status);
                         let mut active_status = status.clone();
                         active_status["recent"] = json!(
                             recent
@@ -694,43 +1043,79 @@ pub fn run(
                                 reconcile_intent(&backend, &dest, record, &paused)?;
                                 if record.hash != hash || (journaled && record.intent.is_some()) {
                                     let etag = record.etag.clone();
-                                    record.intent = Some(hash.clone());
-                                    if was_confirmed {
-                                        confirmed_files -= 1;
-                                        was_confirmed = false;
-                                        recent.retain(|item| {
-                                            logical_path(item) != Some(dest.as_str())
-                                        });
-                                        manifest.recent = recent_paths(&recent);
-                                    }
-                                    s.save("manifest.json", &manifest)?;
-                                    uploaded = Some(backend.upload_backup_path(
+                                    let attempt = backend.upload_backup_path_checked(
                                         &dest,
                                         &spool,
                                         etag.as_deref(),
                                         progress,
-                                    )?);
+                                        |current| {
+                                            let record = manifest.files.get_mut(&dest).unwrap();
+                                            check_backup_target(
+                                                &backend, &dest, record, current, &paused,
+                                            )?;
+                                            record.intent = Some(hash.clone());
+                                            if was_confirmed {
+                                                confirmed_files -= 1;
+                                                was_confirmed = false;
+                                                recent.retain(|item| {
+                                                    logical_path(item) != Some(dest.as_str())
+                                                });
+                                                manifest.recent = recent_paths(&recent);
+                                            }
+                                            s.save("manifest.json", &manifest)
+                                        },
+                                    );
+                                    if attempt.is_err() && was_confirmed {
+                                        // Preflight did not invoke the save-intent callback.
+                                        // Retain the old ID, ETag and digest for a safe retry.
+                                        manifest.files.get_mut(&dest).unwrap().needs_recheck = true;
+                                        recent.retain(|item| {
+                                            logical_path(item) != Some(dest.as_str())
+                                        });
+                                        manifest.recent = recent_paths(&recent);
+                                        s.save("manifest.json", &manifest)?;
+                                    }
+                                    uploaded = Some(attempt?);
+                                } else if record.needs_recheck {
+                                    // The local file reverted to its old bytes. A previous
+                                    // rejection means its remote baseline is no longer assured.
+                                    let current = backend.get_metadata_by_path(&dest)?;
+                                    check_backup_target(
+                                        &backend,
+                                        &dest,
+                                        record,
+                                        current.as_ref(),
+                                        &paused,
+                                    )?;
                                 }
                             }
                             uploaded
                         };
                         let record = manifest.files.get_mut(&dest).unwrap();
-                        let uploaded_size = uploaded.map(|uploaded| {
+                        let uploaded_size = if let Some(entry) = uploaded {
+                            let size = entry.size;
                             if !versioned {
-                                record.hash = hash;
-                                record.etag = Some(uploaded.etag);
-                                record.intent = None;
+                                confirm_original(
+                                    record,
+                                    &dest,
+                                    hash,
+                                    entry,
+                                    backend.capabilities().conditional_upload,
+                                )?;
                             }
-                            uploaded.size
-                        });
+                            Some(size)
+                        } else {
+                            None
+                        };
+                        record.needs_recheck = false;
                         record.fingerprint = fingerprint;
                         let newly_confirmed = !was_confirmed && record.is_confirmed();
                         if newly_confirmed {
                             confirmed_files += 1;
                         }
-                        if let Some(size) =
-                            uploaded_size.or_else(|| newly_confirmed.then_some(info.len()))
-                        {
+                        let completed_size =
+                            uploaded_size.or_else(|| newly_confirmed.then_some(info.len()));
+                        if let Some(size) = completed_size {
                             let mut item = transfer;
                             if let Some(path) = &record.version_path {
                                 item["path"] = json!(path);
@@ -746,14 +1131,14 @@ pub fn run(
                         }
                         s.save("manifest.json", &manifest)?;
                         fs::remove_file(spool)?;
+                        status["recent"] = json!(recent);
+                        status["confirmed_files"] = json!(confirmed_files);
+                        scan.publish(&s, &mut status, true)?;
                     }
                     if versioned && !has_content {
-                        ensure_directory(
-                            &backend,
-                            &remote,
-                            Some(&mut checked_version_directories),
-                        )?;
+                        ensure_directory(&backend, &remote, &mut checked_directories)?;
                     }
+                    scan.directories += 1;
                 }
             }
             scanned = true;
@@ -767,17 +1152,38 @@ pub fn run(
         status["recent"] = json!(recent);
         status["confirmed_files"] = json!(confirmed_files);
         status["completed_scan"] = json!(scanned);
+        scan.update(&mut status);
         if let Err(error) = result {
-            status["state"] = json!(if paused.exists() { "paused" } else { "error" });
-            status["error"] = json!(if paused.exists() {
-                "同步已暂停".to_owned()
+            if paused.exists() {
+                status["state"] = json!("paused");
+                status["error"] = json!("同步已暂停");
             } else {
-                error.to_string()
-            });
+                let message = error.to_string();
+                s.save(
+                    "last-error.json",
+                    &BackupFailure {
+                        binding: manifest.binding.clone(),
+                        message: message.clone(),
+                    },
+                )?;
+                previous_error = Some(message.clone());
+                status["state"] = json!("error");
+                status["error"] = json!(message);
+                status["last_error"] = json!(previous_error);
+            }
+        }
+        if incremental && manifest.remember_directories(visited, status["state"] == "idle") {
+            s.save("manifest.json", &manifest)?;
+        }
+        if incremental {
+            directory_checks.save_round(&s, &manifest, checked_directories)?;
         }
         s.save("report.json", &status)?;
         cleanup_spool(state, p)?;
-        thread::sleep(Duration::from_secs(10));
+        let Some(interval) = interval else {
+            return Ok(());
+        };
+        thread::sleep(interval);
     }
 }
 
@@ -964,6 +1370,11 @@ mod tests {
             etag: Some("old".into()),
             ..Default::default()
         };
+        // Old unconfirmed updates with no identity cannot safely adopt
+        // a different ETag based only on the pending bytes.
+        assert!(reconcile_intent(&backend, "/backup/file", &mut record, &pause).is_err());
+        assert_eq!(record.intent.as_ref(), Some(&hash));
+        record.remote_id = Some(entry.remote_id.clone());
         reconcile_intent(&backend, "/backup/file", &mut record, &pause).unwrap();
         assert_eq!(record.hash, hash);
         assert_eq!(record.etag.as_deref(), Some(entry.etag.as_str()));
@@ -1025,10 +1436,13 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let calls = attempts.clone();
         let stop_config = dir.dir.join("folders.json");
+        let attempt_report = dir.dir.join("report.json");
         provider.before_mutation = Some(Arc::new(move || {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 anyhow::bail!("synthetic upload failure");
             }
+            let retry: Value = serde_json::from_slice(&fs::read(&attempt_report)?)?;
+            assert_eq!(retry["last_error"], "synthetic upload failure");
             // After the successful retry, stop the actual worker at its next
             // configuration read, without adding a production test hook.
             fs::write(&stop_config, b"invalid test configuration")?;
@@ -1066,6 +1480,12 @@ mod tests {
         assert_eq!(failed["error"], "synthetic upload failure");
         assert_eq!(failed["confirmed_files"], 1);
         assert_eq!(finished["state"], "idle");
+        assert_eq!(finished["last_error"], "synthetic upload failure");
+        assert_eq!(
+            last_error(&dir, "synthetic-binding").as_deref(),
+            Some("synthetic upload failure")
+        );
+        assert_eq!(last_error(&dir, "another-binding"), None);
         assert_eq!(finished["confirmed_files"], 1);
         assert_eq!(manifest.confirmed_files(), 1);
         assert_eq!(finished["recent"][0]["logical_path"], dest);
@@ -1082,6 +1502,73 @@ mod tests {
             provider.download(&latest.remote_id).unwrap(),
             b"changed source"
         );
+    }
+
+    #[test]
+    fn confirmed_upload_leaves_the_active_report_before_the_next_upload() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = State::new(root.path().join("state")).unwrap();
+        let profile = Profile {
+            id: "backup-progress".into(),
+            mount_path: root.path().join("mount"),
+            ..Default::default()
+        };
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("one.txt"), b"one").unwrap();
+        fs::write(source.join("two.txt"), b"two").unwrap();
+        save_folders(
+            &state,
+            &profile,
+            &[Folder {
+                local: source,
+                remote: "/backup".into(),
+                enabled: true,
+            }],
+        )
+        .unwrap();
+
+        let mut provider = OpaqueProvider::default();
+        provider.create_folder("/backup").unwrap();
+        let dir = directory(&state, &profile).unwrap();
+        let stop_config = dir.dir.join("folders.json");
+        let (observed, snapshots) = mpsc::channel();
+        let uploads = AtomicUsize::new(0);
+        provider.before_mutation = Some(Arc::new(move || {
+            if uploads.fetch_add(1, Ordering::SeqCst) == 1 {
+                let manifest = dir.read::<Manifest>("manifest.json")?;
+                let report = dir.read::<Value>("report.json")?;
+                observed.send((manifest, report))?;
+            }
+            Ok(())
+        }));
+        let worker = thread::spawn(move || {
+            run(
+                &state,
+                &profile,
+                Backend::new(provider),
+                "synthetic-binding".into(),
+                vec![],
+            )
+        });
+        let observed = snapshots.recv_timeout(Duration::from_secs(5));
+        // Stop the worker at its next configuration read.
+        fs::write(stop_config, b"invalid test configuration").unwrap();
+        assert!(worker.join().unwrap().is_err());
+
+        let (manifest, report) = observed.unwrap();
+        assert_eq!(manifest.confirmed_files(), 1);
+        assert_eq!(report["state"], "scanning");
+        assert_eq!(report["active"], json!([]));
+        assert_eq!(report["confirmed_files"], 1);
+        assert_eq!(report["completed_scan"], false);
+        assert_eq!(report["recent"][0]["path"], manifest.recent[0]);
+        assert_eq!(report["recent"][0]["state"], "已备份");
     }
 
     #[test]
@@ -1127,6 +1614,327 @@ mod tests {
     }
 
     #[test]
+    fn original_path_scan_checks_each_remote_directory_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::new(temp.path().join("state")).unwrap();
+        let profile = Profile {
+            id: "directory-lookups".into(),
+            mount_path: temp.path().join("mount"),
+            ..Default::default()
+        };
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("shared/left/empty")).unwrap();
+        fs::create_dir_all(source.join("shared/right/empty")).unwrap();
+        save_folders(
+            &state,
+            &profile,
+            &[Folder {
+                local: source.clone(),
+                remote: "/backup".into(),
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let dir = directory(&state, &profile).unwrap();
+        let provider = OpaqueProvider::default();
+        provider.create_folder("/backup").unwrap();
+        provider.create_folder("/backup/shared").unwrap();
+        provider.create_folder("/backup/shared/left").unwrap();
+        let unchanged = source.join("shared/left/unchanged.txt");
+        fs::write(&unchanged, b"unchanged").unwrap();
+        let info = fs::metadata(&unchanged).unwrap();
+        let entry = provider
+            .upload("/backup/shared/left/unchanged.txt", b"unchanged".to_vec())
+            .unwrap();
+        let manifest = Manifest {
+            binding: "fixture".into(),
+            files: BTreeMap::from([(
+                entry.path,
+                Record {
+                    hash: format!("{:x}", Sha256::digest(b"unchanged")),
+                    etag: Some(entry.etag),
+                    fingerprint: format!("{}:{:?}", info.len(), info.modified().unwrap()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        dir.save("manifest.json", &manifest).unwrap();
+
+        let backend = Backend::new(provider.clone());
+        let worker =
+            thread::spawn(move || run(&state, &profile, backend, "fixture".into(), vec![]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = dir.read::<Value>("report.json").unwrap_or_default();
+            if matches!(report["state"].as_str(), Some("idle" | "error"))
+                || worker.is_finished()
+                || Instant::now() >= deadline
+            {
+                break report;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(report["state"], "idle", "{report}");
+        assert_eq!(report["confirmed_files"], 1);
+
+        let expected = [
+            "/backup",
+            "/backup/shared",
+            "/backup/shared/left",
+            "/backup/shared/left/empty",
+            "/backup/shared/right",
+            "/backup/shared/right/empty",
+        ];
+        let mut lookups = provider.metadata_lookups.lock().unwrap().clone();
+        lookups.sort();
+        assert_eq!(lookups, expected);
+        let remote = provider.list_all().unwrap();
+        assert!(expected.iter().all(|path| {
+            remote
+                .iter()
+                .any(|entry| entry.is_dir && entry.path.as_str() == *path)
+        }));
+    }
+
+    #[test]
+    fn onedrive_scan_uses_existing_records_and_only_rechecks_new_or_changed_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::new(temp.path().join("state")).unwrap();
+        let profile = Profile {
+            id: "incremental-onedrive".into(),
+            kind: "onedrive".into(),
+            mount_path: temp.path().join("mount"),
+            ..Default::default()
+        };
+        let source = temp.path().join("source");
+        let provider = OpaqueProvider::default();
+        provider.create_folder("/backup").unwrap();
+        let mut manifest = Manifest {
+            binding: "incremental-test".into(),
+            ..Default::default()
+        };
+        for folder in ["changed", "unchanged"] {
+            fs::create_dir_all(source.join(folder)).unwrap();
+            let local = source.join(folder).join("file.txt");
+            fs::write(&local, b"original").unwrap();
+            let meta = fs::metadata(local).unwrap();
+            let remote = format!("/backup/{folder}");
+            provider.create_folder(&remote).unwrap();
+            let entry = provider
+                .upload(&format!("{remote}/file.txt"), b"original".to_vec())
+                .unwrap();
+            manifest.files.insert(
+                entry.path,
+                Record {
+                    hash: format!("{:x}", Sha256::digest(b"original")),
+                    etag: Some(entry.etag),
+                    fingerprint: format!("{}:{:?}", meta.len(), meta.modified().unwrap()),
+                    ..Default::default()
+                },
+            );
+        }
+        let dir = directory(&state, &profile).unwrap();
+        dir.save("manifest.json", &manifest).unwrap();
+        save_folders(
+            &state,
+            &profile,
+            &[Folder {
+                local: source.clone(),
+                remote: "/backup".into(),
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let backend = Backend::new(provider.clone());
+        let worker = thread::spawn(move || {
+            run(&state, &profile, backend, "incremental-test".into(), vec![])
+        });
+        let wait_for_scan = |directories| {
+            let deadline = Instant::now() + Duration::from_secs(14);
+            loop {
+                let report = dir.read::<Value>("report.json").unwrap_or_default();
+                if (report["state"] == "idle"
+                    && report["scanned_directories"] == json!(directories))
+                    || report["state"] == "error"
+                    || worker.is_finished()
+                    || Instant::now() >= deadline
+                {
+                    break report;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let first = wait_for_scan(3);
+        let first_lookups = provider.metadata_lookups.lock().unwrap().clone();
+        fs::create_dir(source.join("new-empty")).unwrap();
+        fs::write(source.join("changed/file.txt"), b"local update").unwrap();
+        let second = wait_for_scan(4);
+        fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
+        assert!(worker.join().unwrap().is_err());
+
+        assert_eq!(first["state"], "idle", "{first}");
+        assert_eq!(first["scanned_entries"], 4);
+        assert!(first_lookups.is_empty(), "{first_lookups:?}");
+        assert_eq!(second["state"], "idle", "{second}");
+        assert_eq!(second["scanned_entries"], 5);
+        assert_eq!(second["confirmed_files"], 2);
+        let mut folders: Vec<_> = provider
+            .metadata_lookups
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| !path.ends_with("/file.txt"))
+            .cloned()
+            .collect();
+        folders.sort();
+        assert_eq!(folders, ["/backup", "/backup/changed", "/backup/new-empty"]);
+        assert!(
+            provider
+                .list_all()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.is_dir && entry.path == "/backup/new-empty")
+        );
+        let changed = provider
+            .list_directory("/backup/changed")
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            provider.download(&changed.remote_id).unwrap(),
+            b"local update"
+        );
+        let refreshed: Manifest = dir.read("manifest.json").unwrap();
+        assert_eq!(refreshed.directories.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn onedrive_recheck_budget_prioritizes_the_oldest_deadlines() {
+        let paths: Vec<_> = (0..DIRECTORY_RECHECKS_PER_ROUND + 2)
+            .map(|index| format!("/backup/{index:02}"))
+            .collect();
+        let first_deadline = 100;
+        let mut checks = DirectoryChecks {
+            due: paths
+                .iter()
+                .cloned()
+                .map(|path| (path, first_deadline))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(checks.due_paths(first_deadline - 1).is_empty());
+        let (first, tail) = paths.split_at(DIRECTORY_RECHECKS_PER_ROUND);
+        assert_eq!(
+            checks.due_paths(first_deadline),
+            first.iter().map(String::as_str).collect()
+        );
+
+        let next_deadline = first_deadline + DIRECTORY_RECHECK_INTERVAL.as_secs();
+        for path in first {
+            checks.due.insert(path.clone(), next_deadline);
+        }
+        let selected = checks.due_paths(next_deadline);
+        assert_eq!(selected.len(), DIRECTORY_RECHECKS_PER_ROUND);
+        assert!(tail.iter().all(|path| selected.contains(path.as_str())));
+    }
+
+    #[test]
+    fn onedrive_rechecks_expired_directory_without_a_local_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::new(temp.path().join("state")).unwrap();
+        let profile = Profile {
+            id: "onedrive-directory-expiry".into(),
+            kind: "onedrive".into(),
+            mount_path: temp.path().join("mount"),
+            ..Default::default()
+        };
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("empty")).unwrap();
+        let folders = [Folder {
+            local: source,
+            remote: "/backup".into(),
+            enabled: true,
+        }];
+        let provider = OpaqueProvider::default();
+        provider.create_folder("/backup").unwrap();
+        let target = "/backup/empty";
+        let original = provider.create_folder(target).unwrap();
+        let dir = directory(&state, &profile).unwrap();
+        let known = BTreeSet::from(["/backup".into(), target.into()]);
+        let manifest = Manifest {
+            binding: "fixture".into(),
+            directories: Some(known.clone()),
+            ..Default::default()
+        };
+        dir.save("manifest.json", &manifest).unwrap();
+        let future = directory_recheck_deadline();
+        let mut checks = DirectoryChecks {
+            binding: "fixture".into(),
+            due: known.into_iter().map(|path| (path, future)).collect(),
+        };
+        dir.save(DIRECTORY_CHECKS_FILE, &checks).unwrap();
+
+        let run_round = || {
+            save_folders(&state, &profile, &folders).unwrap();
+            dir.save("report.json", &json!({"state":"starting"}))
+                .unwrap();
+            let state = State::new(state.dir.clone()).unwrap();
+            let profile = profile.clone();
+            let backend = Backend::new(provider.clone());
+            let worker =
+                thread::spawn(move || run(&state, &profile, backend, "fixture".into(), vec![]));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let result = loop {
+                let report = dir.read::<Value>("report.json").unwrap_or_default();
+                if matches!(report["state"].as_str(), Some("idle" | "error"))
+                    || worker.is_finished()
+                    || Instant::now() >= deadline
+                {
+                    break report;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
+            assert!(worker.join().unwrap().is_err());
+            result
+        };
+
+        let first = run_round();
+        assert_eq!(first["state"], "idle", "{first}");
+        assert!(provider.metadata_lookups.lock().unwrap().is_empty());
+        let recorded: DirectoryChecks = dir.read(DIRECTORY_CHECKS_FILE).unwrap();
+        assert_eq!(
+            recorded.due, checks.due,
+            "a local scan changed the recheck deadline"
+        );
+
+        provider
+            .rename(&original.remote_id, "/retained-empty")
+            .unwrap();
+        checks.due.insert(target.into(), 0);
+        dir.save(DIRECTORY_CHECKS_FILE, &checks).unwrap();
+        let second = run_round();
+        assert_eq!(second["state"], "idle", "{second}");
+        assert_eq!(
+            *provider.metadata_lookups.lock().unwrap(),
+            ["/backup", target]
+        );
+        let entries = provider.list_all().unwrap();
+        let recreated = entries.iter().find(|entry| entry.path == target).unwrap();
+        assert_ne!(recreated.remote_id, original.remote_id);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == "/retained-empty"
+                    && entry.remote_id == original.remote_id)
+        );
+        let recorded: DirectoryChecks = dir.read(DIRECTORY_CHECKS_FILE).unwrap();
+        assert!(recorded.due[target] > epoch_seconds());
+    }
+
+    #[test]
     fn default_backup_updates_original_path_even_when_versions_are_supported() {
         let temp = tempfile::tempdir().unwrap();
         let state = State::new(temp.path().join("state")).unwrap();
@@ -1157,22 +1965,16 @@ mod tests {
         let old = provider
             .upload("/backup/file.txt", b"old content".to_vec())
             .unwrap();
-        directory.save("manifest.json",&json!({"binding":"fixture","files":{"/backup/file.txt":{"hash":"previous","etag":old.etag,"intent":null}}})).unwrap();
-        let stop = directory.dir.join("folders.json");
-        provider.before_mutation = Some(Arc::new(move || {
-            fs::write(&stop, b"stop disposable worker")?;
-            Ok(())
-        }));
-        assert!(
-            run(
-                &state,
-                &profile,
-                Backend::new(provider.clone()),
-                "fixture".into(),
-                vec![]
+        directory
+            .save(
+                "manifest.json",
+                &json!({"binding":"fixture","files":{"/backup/file.txt":{
+            "hash": format!("{:x}", Sha256::digest(b"old content")),
+            "etag":old.etag,"intent":null}}}),
             )
-            .is_err()
-        );
+            .unwrap();
+        let report = review_scan(&state, &profile, &provider).unwrap();
+        assert_eq!(report["state"], "idle", "{report}");
         let entries = provider.list_directory("/backup").unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "/backup/file.txt");
@@ -1270,5 +2072,327 @@ mod tests {
         let item = confirmed_item(dest, &manifest.files[dest], &[]).unwrap();
         assert_eq!(item["path"], second.path);
         assert_eq!(recent_paths(&[item]), [dest]);
+    }
+
+    // Restart the worker with the same persisted manifest after each scan.
+    fn review_scan(
+        state: &State,
+        profile: &Profile,
+        provider: &OpaqueProvider,
+    ) -> anyhow::Result<Value> {
+        run_scans(
+            state,
+            profile,
+            Backend::new(provider.clone()),
+            "fixture".into(),
+            vec![],
+            None,
+        )?;
+        report(state, profile)
+    }
+
+    fn review_backup(root: &Path) -> anyhow::Result<(State, Profile, OpaqueProvider)> {
+        let state = State::new(root.join("state"))?;
+        let profile = Profile {
+            id: "review".into(),
+            mount_path: root.join("mount"),
+            ..Default::default()
+        };
+        let path = root.join("source");
+        fs::create_dir(&path)?;
+        fs::write(path.join("file.txt"), b"A")?;
+        save_folders(
+            &state,
+            &profile,
+            &[Folder {
+                local: path,
+                remote: "/backup".into(),
+                enabled: true,
+            }],
+        )?;
+        let mut provider = OpaqueProvider::default();
+        provider.recoverable = true;
+        provider.versioned = true;
+        provider.caps.conditional_upload = false;
+        provider.create_folder("/backup")?;
+        Ok((state, profile, provider))
+    }
+
+    #[test]
+    fn review_rejected_create_must_not_adopt_a_foreign_object() -> anyhow::Result<()> {
+        for conditional in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (state, profile, mut provider) = review_backup(temp.path())?;
+            provider.caps.conditional_upload = conditional;
+            let foreign = provider.upload("/backup/file.txt", b"A".to_vec())?;
+            for bytes in [b"A".as_slice(), b"A", b"BB"] {
+                fs::write(temp.path().join("source/file.txt"), bytes)?;
+                let result = review_scan(&state, &profile, &provider)?;
+                assert_eq!(result["state"], "error");
+                assert_eq!(result["confirmed_files"], 0);
+                let manifest: Manifest = directory(&state, &profile)?.read("manifest.json")?;
+                assert!(!manifest.files.contains_key(&foreign.path));
+                assert_eq!(provider.download(&foreign.remote_id)?, b"A");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_unacknowledged_create_cannot_claim_a_racing_writer() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, profile, mut provider) = review_backup(temp.path())?;
+        let dir = directory(&state, &profile)?;
+        let other = provider.clone();
+        provider.before_mutation = Some(Arc::new(move || {
+            let manifest: Manifest = dir.read("manifest.json")?;
+            let entry = &manifest.files["/backup/file.txt"];
+            assert!(entry.intent.is_some() && entry.etag.is_none());
+            other.upload("/backup/file.txt", b"A".to_vec())?;
+            Ok(())
+        }));
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "error");
+        provider.before_mutation = None;
+        let foreign = provider.get_metadata_by_path("/backup/file.txt")?.unwrap();
+        for bytes in [b"A".as_slice(), b"BB"] {
+            fs::write(temp.path().join("source/file.txt"), bytes)?;
+            let retry = review_scan(&state, &profile, &provider)?;
+            assert_eq!(retry["state"], "error");
+            assert_eq!(retry["confirmed_files"], 0);
+            assert_eq!(provider.download(&foreign.remote_id)?, b"A");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_legacy_mixed_manifest_preserves_each_intent_and_baseline() -> anyhow::Result<()> {
+        let mut manifest: Manifest = serde_json::from_value(json!({
+            "binding": "fixture",
+            "files": {
+                "/a": {"hash":"original", "etag":"a1", "intent":null,
+                    "version_intent":{"path":"/a.v","hash":"independent"}},
+                "/b": {"hash":"independent", "etag":"b-version", "intent":"pending-original",
+                    "version_path":"/b.v"},
+                "/c": {"hash":"original", "etag":"c1", "intent":null}
+            },
+            "retained_versions": {
+                "/c": {"hash":"independent", "etag":"c-version", "intent":null,
+                    "version_path":"/c.v"}
+            }
+        }))?;
+        assert!(manifest.select_strategy(false).is_err());
+        manifest.select_strategy(true)?;
+        let version = manifest.files.get_mut("/a").unwrap();
+        assert!(!version.is_confirmed());
+        assert!(version.etag.is_none());
+        assert_eq!(version.version_intent.as_ref().unwrap().path, "/a.v");
+        confirm_version(
+            version,
+            &MetadataEntry::new_file("version", "/a.v", 2, 42, "a-version"),
+        );
+        assert_eq!(manifest.confirmed_files(), 3);
+
+        let mut restored: Manifest = serde_json::from_value(serde_json::to_value(manifest)?)?;
+        restored.select_strategy(false)?;
+        assert_eq!(restored.files["/a"].etag.as_deref(), Some("a1"));
+        assert_eq!(restored.files["/a"].hash, "original");
+        assert_eq!(
+            restored.files["/b"].intent.as_deref(),
+            Some("pending-original")
+        );
+        assert!(restored.files["/b"].etag.is_none());
+        assert_eq!(restored.files["/c"].etag.as_deref(), Some("c1"));
+        assert_eq!(restored.confirmed_files(), 2);
+        restored.select_strategy(true)?;
+        assert_eq!(restored.files["/a"].etag.as_deref(), Some("a-version"));
+        assert_eq!(restored.files["/b"].etag.as_deref(), Some("b-version"));
+        assert_eq!(restored.files["/c"].etag.as_deref(), Some("c-version"));
+        Ok(())
+    }
+
+    #[test]
+    fn review_switching_backup_strategy_preserves_original_baseline() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, mut profile, provider) = review_backup(temp.path())?;
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        let original = provider.get_metadata_by_path("/backup/file.txt")?.unwrap();
+        profile
+            .options
+            .insert("backup_strategy".into(), json!("versioned"));
+        fs::write(temp.path().join("source/file.txt"), b"BB")?;
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        assert_eq!(provider.list_directory("/backup")?.len(), 2);
+        assert_eq!(provider.download(&original.remote_id)?, b"A");
+        profile
+            .options
+            .insert("backup_strategy".into(), json!("replace"));
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        assert_eq!(provider.download(&original.remote_id)?, b"BB");
+        profile
+            .options
+            .insert("backup_strategy".into(), json!("versioned"));
+        let returned = review_scan(&state, &profile, &provider)?;
+        assert_eq!(returned["state"], "idle");
+        assert_eq!(returned["confirmed_files"], 1);
+        assert_eq!(provider.list_directory("/backup")?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_strategy_roundtrip_must_not_overwrite_a_new_object_with_the_same_etag()
+    -> anyhow::Result<()> {
+        for conditional in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (state, mut profile, mut provider) = review_backup(temp.path())?;
+            provider.caps.conditional_upload = conditional;
+            let path = "/backup/file.txt";
+            assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+            let original = provider.get_metadata_by_path(path)?.unwrap();
+            profile
+                .options
+                .insert("backup_strategy".into(), json!("versioned"));
+            fs::write(temp.path().join("source/file.txt"), b"BB")?;
+            assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+            provider.rename(&original.remote_id, "/backup/old.txt")?;
+            let other = provider.upload(path, b"external".to_vec())?;
+            assert_ne!(original.remote_id, other.remote_id);
+            assert_eq!(original.etag, other.etag);
+            profile
+                .options
+                .insert("backup_strategy".into(), json!("replace"));
+            let result = review_scan(&state, &profile, &provider)?;
+            assert_eq!(provider.download(&other.remote_id)?, b"external");
+            assert_eq!(result["state"], "error");
+            assert_eq!(provider.download(&original.remote_id)?, b"A");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_lost_update_must_not_adopt_a_new_object_with_the_same_bytes() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, profile, mut provider) = review_backup(temp.path())?;
+        provider.caps.conditional_upload = true;
+        let path = "/backup/file.txt";
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        let original = provider.get_metadata_by_path(path)?.unwrap();
+        let other = provider.clone();
+        provider.before_mutation = Some(Arc::new(move || {
+            other.rename(&original.remote_id, "/backup/old.txt")?;
+            let foreign = other.upload(path, b"other".to_vec())?;
+            other.upload_with_etag(path, b"BB".to_vec(), Some(&foreign.etag))?;
+            Ok(())
+        }));
+        fs::write(temp.path().join("source/file.txt"), b"BB")?;
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "error");
+        provider.before_mutation = None;
+        let replacement = provider.get_metadata_by_path(path)?.unwrap();
+        fs::write(temp.path().join("source/file.txt"), b"CCC")?;
+        let retry = review_scan(&state, &profile, &provider)?;
+        assert_eq!(provider.download(&replacement.remote_id)?, b"BB");
+        assert_eq!(retry["state"], "error");
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_acknowledged_snapshot_may_rotate_the_backup_identity() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let backend = Backend::new(OpaqueProvider::default());
+        let path = "/backup/file.txt";
+        let paused = temp.path().join("paused");
+        let mut record = Record {
+            hash: "first".into(),
+            remote_id: Some("snapshot-1".into()),
+            etag: Some("version-1".into()),
+            intent: Some("second".into()),
+            ..Default::default()
+        };
+        let next = MetadataEntry::new_file("snapshot-2", path, 2, 1, "version-2");
+        assert!(check_backup_target(&backend, path, &mut record, Some(&next), &paused).is_err());
+        assert!(confirm_original(&mut record, path, "second".into(), next.clone(), true).is_err());
+        assert_eq!(record.remote_id.as_deref(), Some("snapshot-1"));
+        assert_eq!(record.intent.as_deref(), Some("second"));
+        confirm_original(&mut record, path, "second".into(), next.clone(), false)?;
+        assert!(record.intent.is_none());
+        assert_eq!(record.remote_id.as_deref(), Some("snapshot-2"));
+        assert_eq!(record.etag.as_deref(), Some("version-2"));
+        check_backup_target(&backend, path, &mut record, Some(&next), &paused)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_backup_checks_original_digest_before_learning_the_id() -> anyhow::Result<()> {
+        for replaced in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (state, profile, provider) = review_backup(temp.path())?;
+            let path = "/backup/file.txt";
+            let original = provider.upload(path, b"A".to_vec())?;
+            let dir = directory(&state, &profile)?;
+            dir.save(
+                "manifest.json",
+                &json!({
+                    "binding":"fixture",
+                    "files":{(path):{"hash":format!("{:x}",Sha256::digest(b"A")),
+                        "etag":original.etag,"intent":null}}
+                }),
+            )?;
+            if replaced {
+                provider.rename(&original.remote_id, "/backup/old.txt")?;
+                let replacement = provider.upload(path, b"external".to_vec())?;
+                assert_ne!(replacement.remote_id, original.remote_id);
+                assert_eq!(replacement.etag, original.etag);
+            }
+            fs::write(temp.path().join("source/file.txt"), b"BB")?;
+            let result = review_scan(&state, &profile, &provider)?;
+            let current = provider.get_metadata_by_path(path)?.unwrap();
+            let manifest: Value = dir.read("manifest.json")?;
+            if replaced {
+                assert_eq!(result["state"], "error");
+                assert_eq!(provider.download(&current.remote_id)?, b"external");
+                assert!(manifest["files"][path]["remote_id"].is_null());
+                assert!(manifest["files"][path]["intent"].is_null());
+            } else {
+                assert_eq!(result["state"], "idle");
+                assert_eq!(provider.download(&current.remote_id)?, b"BB");
+                assert_eq!(manifest["files"][path]["remote_id"], current.remote_id);
+                assert_eq!(manifest["files"][path]["etag"], current.etag);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_switching_back_still_refuses_external_changes() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, mut profile, provider) = review_backup(temp.path())?;
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        let original = provider.get_metadata_by_path("/backup/file.txt")?.unwrap();
+        profile
+            .options
+            .insert("backup_strategy".into(), json!("versioned"));
+        // Unchanged local data still needs a first independent version.
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        assert_eq!(provider.list_directory("/backup")?.len(), 2);
+        provider.upload_with_etag(&original.path, b"external".to_vec(), Some(&original.etag))?;
+        fs::write(temp.path().join("source/file.txt"), b"BB")?;
+        profile
+            .options
+            .insert("backup_strategy".into(), json!("replace"));
+        for attempt in 0..3 {
+            if attempt == 2 {
+                // A local revert cannot hide the unresolved external edit.
+                fs::write(temp.path().join("source/file.txt"), b"A")?;
+            }
+            let rejected = review_scan(&state, &profile, &provider)?;
+            assert_eq!(rejected["state"], "error");
+            assert_eq!(rejected["confirmed_files"], 0);
+            assert_eq!(rejected["recent"], json!([]));
+        }
+        let manifest: Manifest = directory(&state, &profile)?.read("manifest.json")?;
+        let record = &manifest.files[&original.path];
+        assert_eq!(record.etag.as_ref(), Some(&original.etag));
+        assert!(record.intent.is_none());
+        assert_eq!(provider.download(&original.remote_id)?, b"external");
+        Ok(())
     }
 }

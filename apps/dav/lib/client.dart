@@ -14,7 +14,9 @@ class AuthorizationExpired extends StateError {
   AuthorizationExpired(super.message);
 }
 
-enum TransferPhase { running, completed, failed, unconfirmed }
+enum TransferPhase { running, completed, failed, cancelled, unconfirmed }
+
+enum _TransferDispatch { pending, cancelled, sent }
 
 class Transfer {
   Transfer(this.id, this.operation, this.args, {this.account});
@@ -25,10 +27,12 @@ class Transfer {
   int done = 0;
   int total = 0;
   TransferPhase phase = TransferPhase.running;
+  _TransferDispatch _dispatch = _TransferDispatch.pending;
   String get stateKey => switch (phase) {
     TransferPhase.running => '传输中',
     TransferPhase.completed => '已完成',
     TransferPhase.failed => '未完成',
+    TransferPhase.cancelled => '已取消',
     TransferPhase.unconfirmed => '结果未确认',
   };
   String get state => tr(stateKey);
@@ -37,6 +41,7 @@ class Transfer {
       '传输中' => TransferPhase.running,
       '已完成' => TransferPhase.completed,
       '未完成' => TransferPhase.failed,
+      '已取消' => TransferPhase.cancelled,
       '结果未确认' => TransferPhase.unconfirmed,
       _ => throw ArgumentError.value(value, 'state'),
     };
@@ -116,16 +121,35 @@ class StorageClient extends ChangeNotifier {
   Json status = {};
   String? selected;
   String path = '/';
-  final Map<String, String> connectionErrors = {};
-  final Set<String> needsAuthorization = {};
+  final _connectionFailures =
+      <String, ({Object? revision, String message, bool needsAuthorization})>{};
 
-  void _recordConnectionError(String id, Object error) {
-    connectionErrors[id] = error.toString().replaceFirst('Bad state: ', '');
-    if (error is AuthorizationExpired) {
-      needsAuthorization.add(id);
-    } else {
-      needsAuthorization.remove(id);
+  Map<String, String> get connectionErrors => {
+    for (final failure in _connectionFailures.entries)
+      failure.key: failure.value.message,
+  };
+  Set<String> get needsAuthorization => {
+    for (final failure in _connectionFailures.entries)
+      if (failure.value.needsAuthorization) failure.key,
+  };
+  Iterable<String> get connectionIssueNotices sync* {
+    for (final profile in profiles) {
+      final failure = _connectionFailures[profile['id']];
+      if (failure != null) {
+        yield '${profile['name']} · ${tr(failure.message)}';
+      }
     }
+  }
+
+  void _recordConnectionError(String id, Object? revision, Object error) {
+    if (!profiles.any((p) => p['id'] == id && p['revision'] == revision)) {
+      return;
+    }
+    _connectionFailures[id] = (
+      revision: revision,
+      message: error.toString().replaceFirst('Bad state: ', ''),
+      needsAuthorization: error is AuthorizationExpired,
+    );
   }
 
   String? _error;
@@ -337,12 +361,13 @@ class StorageClient extends ChangeNotifier {
       action(paused ? tr('恢复同步') : tr('暂停同步'), () async {
         status = await request('pause', {'paused': !paused});
       });
-  Future<void> signOut() => action(tr('退出登录'), () async {
-    final id = selected;
+  Future<void> signOut(String id) => action(tr('退出登录'), () async {
     await request('sign_out', {'id': id});
     _invalidateDirectories(id);
-    _showDirectory('/');
-    status = {};
+    if (id == selected) {
+      _showDirectory('/');
+      status = {};
+    }
     await loadProfiles();
     await refreshStatus();
   });
@@ -475,10 +500,18 @@ class StorageClient extends ChangeNotifier {
     final host = hosting
         ? tr(' · 正在共享 {arg0}', [sharing['settings']?['name'] ?? ''])
         : '';
-    return 'TwoDrive$connection$host${!connected && !hosting ? tr(' · 未连接') : ''}';
+    final failures = [
+      for (final p in profiles)
+        if (_connectionFailures[p['id']] case final failure?)
+          tr(failure.needsAuthorization ? '{arg0} 需要重新授权' : '{arg0} 连接失败', [
+            p['name'],
+          ]),
+    ].map((message) => ' · $message').join();
+    return 'TwoDrive$connection$host${!connected && !hosting ? tr(' · 未连接') : ''}$failures';
   }
 
-  String get trayState => error != null || syncError
+  String get trayState =>
+      error != null || syncError || _connectionFailures.isNotEmpty
       ? 'error'
       : proxyFallback || status['overall']?['route_fallback'] == true
       ? 'warning'
@@ -546,21 +579,48 @@ class StorageClient extends ChangeNotifier {
         ],
       ]);
       _process = p;
-      p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((
-        line,
-      ) {
-        try {
-          accept(jsonDecode(line) as Json);
-        } catch (_) {
-          fail(tr('引擎返回无效数据'));
+      Timer? drainTimer;
+      void disconnected(String message) {
+        drainTimer?.cancel();
+        if (_disposed || !identical(_process, p) || !available) return;
+        if (quitting && _pending.isEmpty) {
+          // The final reply was consumed. A closed pipe cannot revoke it.
+          available = false;
+          return;
         }
-      }, onError: (_) => fail(tr('引擎通信中断')));
+        fail(message);
+      }
+
+      p.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(
+            (line) {
+              if (_disposed || !identical(_process, p)) return;
+              try {
+                accept(jsonDecode(line) as Json);
+              } catch (_) {
+                fail(tr('引擎返回无效数据'));
+              }
+            },
+            onError: (_) => disconnected(tr('引擎通信中断')),
+            // exitCode can resolve before the final stdout frames are delivered.
+            // EOF is definitive even while a quit request is still pending.
+            onDone: () => disconnected(tr('引擎通信中断')),
+          );
       // Keep stderr drained without exposing private configuration in the UI.
       p.stderr.drain<void>();
       unawaited(
         p.exitCode.then((code) {
-          if (!quitting) {
-            fail(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+          if (_disposed || !identical(_process, p) || !available) return;
+          void exited() =>
+              disconnected(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+          if (quitting) {
+            // A descendant can keep stdout open indefinitely. Only after
+            // engine exit, allow a short interval to drain a final reply.
+            drainTimer = Timer(const Duration(seconds: 1), exited);
+          } else {
+            exited();
           }
         }),
       );
@@ -679,7 +739,9 @@ class StorageClient extends ChangeNotifier {
       return;
     }
     if (message.containsKey('event')) return;
-    final reply = _pending.remove(id);
+    // A malformed final frame must still be visible to fail() until its
+    // payload has been decoded and the request has actually completed.
+    final reply = _pending[id];
     if (reply == null) {
       return;
     }
@@ -693,6 +755,7 @@ class StorageClient extends ChangeNotifier {
             : StateError(text),
       );
     }
+    _pending.remove(id);
   }
 
   @visibleForTesting
@@ -758,8 +821,10 @@ class StorageClient extends ChangeNotifier {
         _quotaVersions.remove(id);
       }
     }
-    connectionErrors.removeWhere(
-      (id, _) => !profiles.any((p) => p['id'] == id),
+    _connectionFailures.removeWhere(
+      (id, failure) => !profiles.any(
+        (p) => p['id'] == id && p['revision'] == failure.revision,
+      ),
     );
     selected = connected
         ? status['profile'] as String?
@@ -977,14 +1042,16 @@ class StorageClient extends ChangeNotifier {
       _selectingProfile = null;
       _browseGeneration++;
       activeId = ++_id;
+      final revision = profiles
+          .where((p) => p['id'] == id)
+          .firstOrNull?['revision'];
       try {
         late final Json result;
         try {
           result = await request('connect', {'id': id}, activeId);
-          connectionErrors.remove(id);
-          needsAuthorization.remove(id);
+          _connectionFailures.remove(id);
         } catch (e) {
-          _recordConnectionError(id, e);
+          _recordConnectionError(id, revision, e);
           return;
         }
         await refreshStatus();
@@ -1081,13 +1148,12 @@ class StorageClient extends ChangeNotifier {
                 'id': id,
                 'revision': p['revision'],
               }, activeId);
-              connectionErrors.remove(id);
-              needsAuthorization.remove(id);
+              _connectionFailures.remove(id);
               if (quitting || _disposed) break;
               await refreshStatus();
             } catch (e) {
               if (!quitting) {
-                _recordConnectionError(id, e);
+                _recordConnectionError(id, p['revision'], e);
               }
               continue;
             }
@@ -1271,7 +1337,14 @@ class StorageClient extends ChangeNotifier {
     notifyListeners();
     await started;
     try {
+      // The engine cannot cancel an ID it has not received yet. Keep the
+      // transfer running until this point so shutdown waits for its result.
+      if (task._dispatch == _TransferDispatch.cancelled) {
+        task.phase = TransferPhase.cancelled;
+        return;
+      }
       requireProfile(args);
+      task._dispatch = _TransferDispatch.sent;
       final result = await request(task.view ? 'download' : op, args, id);
       if ((result['size'] ?? result['bytes']) case final int size) {
         task.total = size;
@@ -1351,7 +1424,7 @@ class StorageClient extends ChangeNotifier {
       });
       requireProfile(file);
       if (!isProfileMounted(id)) throw StateError('挂载已改变，请重试');
-      await openViewedFile(verified['path'] as String);
+      await openMountedOriginal(verified['path'] as String);
     } catch (e) {
       if (!_disposed) {
         error = '$e'.replaceFirst('Bad state: ', '');
@@ -1363,15 +1436,29 @@ class StorageClient extends ChangeNotifier {
   @protected
   Future<void> openViewedFile(String path) => openLocalFile(path);
 
-  Future<void> cancelTransfer(int id) =>
-      request('cancel', {'id': id}).then((_) {});
-  Future<void> cancel() async {
-    final id = activeId ?? runningTransfers.firstOrNull?.id;
-    if (id != null) {
-      activity = tr('正在取消，等待当前网络读写返回');
-      notifyListeners();
-      await request('cancel', {'id': id});
+  @protected
+  Future<void> openMountedOriginal(String path) => openMountedFile(path);
+
+  Future<void> cancelTransfer(int id) async {
+    final task = runningTransfers.where((task) => task.id == id).firstOrNull;
+    if (task == null) return;
+    if (task._dispatch != _TransferDispatch.sent) {
+      task._dispatch = _TransferDispatch.cancelled;
+      return;
     }
+    await request('cancel', {'id': id});
+  }
+
+  Future<void> cancel() async {
+    final id = activeId;
+    if (id == null) {
+      final transfer = runningTransfers.firstOrNull;
+      if (transfer != null) await cancelTransfer(transfer.id);
+      return;
+    }
+    activity = tr('正在取消，等待当前网络读写返回');
+    notifyListeners();
+    await request('cancel', {'id': id});
   }
 
   Future<void> mountToggle([String? profileId]) {
@@ -1501,7 +1588,17 @@ class StorageClient extends ChangeNotifier {
     await refreshStatus();
   });
   @protected
-  Future<void> closeTransport() async => _process?.stdin.close();
+  Future<void> closeTransport() async {
+    final process = _process;
+    if (process == null) return;
+    try {
+      await process.stdin.close();
+    } finally {
+      // Closing the pipe only signals EOF. Give the engine the remainder
+      // of the existing shutdown timeout to release its state and handles.
+      await process.exitCode;
+    }
+  }
 
   List<Json> quitBlockers = const [];
 
@@ -1530,6 +1627,7 @@ class StorageClient extends ChangeNotifier {
     notifyListeners();
     try {
       if (_transferHistory.flushed case final writes?) await writes;
+      final unconfirmedEngine = available ? null : _process;
       if (available) {
         if (_restoringStartup && activeId != null) {
           await request('cancel', {'id': activeId});
@@ -1542,16 +1640,32 @@ class StorageClient extends ChangeNotifier {
           return false;
         }
       }
-      updates.dispose();
       available = false;
       // The engine may close its pipe immediately after acknowledging quit.
       // That transport cleanup failure does not revoke the confirmed shutdown.
-      try {
-        await closeTransport().timeout(const Duration(seconds: 2));
-      } catch (_) {}
+      final cleanup = closeTransport().timeout(const Duration(seconds: 2));
+      if (unconfirmedEngine == null) {
+        try {
+          await cleanup;
+        } catch (_) {}
+      } else {
+        unawaited(cleanup.catchError((Object _) {}));
+        // Losing the reply channel does not mean the process exited.
+        // Keep the UI and its update checker alive if this retry times out.
+        await unconfirmedEngine.exitCode.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => throw StateError(
+            uiText(
+              '本地引擎仍在运行，请稍后重试退出。',
+              'The local engine is still running. Try quitting again shortly.',
+            ),
+          ),
+        );
+      }
+      updates.dispose();
       return true;
     } catch (e) {
-      _resumeAfterQuitRefusal('$e'.replaceFirst('Bad state: ', ''));
+      _resumeAfterQuitRefusal(e is StateError ? e.message : '$e');
       return false;
     }
   }
