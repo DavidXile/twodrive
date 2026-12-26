@@ -579,21 +579,48 @@ class StorageClient extends ChangeNotifier {
         ],
       ]);
       _process = p;
-      p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((
-        line,
-      ) {
-        try {
-          accept(jsonDecode(line) as Json);
-        } catch (_) {
-          fail(tr('引擎返回无效数据'));
+      Timer? drainTimer;
+      void disconnected(String message) {
+        drainTimer?.cancel();
+        if (_disposed || !identical(_process, p) || !available) return;
+        if (quitting && _pending.isEmpty) {
+          // The final reply was consumed. A closed pipe cannot revoke it.
+          available = false;
+          return;
         }
-      }, onError: (_) => fail(tr('引擎通信中断')));
+        fail(message);
+      }
+
+      p.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(
+            (line) {
+              if (_disposed || !identical(_process, p)) return;
+              try {
+                accept(jsonDecode(line) as Json);
+              } catch (_) {
+                fail(tr('引擎返回无效数据'));
+              }
+            },
+            onError: (_) => disconnected(tr('引擎通信中断')),
+            // exitCode can resolve before the final stdout frames are delivered.
+            // EOF is definitive even while a quit request is still pending.
+            onDone: () => disconnected(tr('引擎通信中断')),
+          );
       // Keep stderr drained without exposing private configuration in the UI.
       p.stderr.drain<void>();
       unawaited(
         p.exitCode.then((code) {
-          if (!quitting) {
-            fail(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+          if (_disposed || !identical(_process, p) || !available) return;
+          void exited() =>
+              disconnected(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+          if (quitting) {
+            // A descendant can keep stdout open indefinitely. Only after
+            // engine exit, allow a short interval to drain a final reply.
+            drainTimer = Timer(const Duration(seconds: 1), exited);
+          } else {
+            exited();
           }
         }),
       );
@@ -712,7 +739,9 @@ class StorageClient extends ChangeNotifier {
       return;
     }
     if (message.containsKey('event')) return;
-    final reply = _pending.remove(id);
+    // A malformed final frame must still be visible to fail() until its
+    // payload has been decoded and the request has actually completed.
+    final reply = _pending[id];
     if (reply == null) {
       return;
     }
@@ -726,6 +755,7 @@ class StorageClient extends ChangeNotifier {
             : StateError(text),
       );
     }
+    _pending.remove(id);
   }
 
   @visibleForTesting
@@ -1597,6 +1627,7 @@ class StorageClient extends ChangeNotifier {
     notifyListeners();
     try {
       if (_transferHistory.flushed case final writes?) await writes;
+      final unconfirmedEngine = available ? null : _process;
       if (available) {
         if (_restoringStartup && activeId != null) {
           await request('cancel', {'id': activeId});
@@ -1609,16 +1640,32 @@ class StorageClient extends ChangeNotifier {
           return false;
         }
       }
-      updates.dispose();
       available = false;
       // The engine may close its pipe immediately after acknowledging quit.
       // That transport cleanup failure does not revoke the confirmed shutdown.
-      try {
-        await closeTransport().timeout(const Duration(seconds: 2));
-      } catch (_) {}
+      final cleanup = closeTransport().timeout(const Duration(seconds: 2));
+      if (unconfirmedEngine == null) {
+        try {
+          await cleanup;
+        } catch (_) {}
+      } else {
+        unawaited(cleanup.catchError((Object _) {}));
+        // Losing the reply channel does not mean the process exited.
+        // Keep the UI and its update checker alive if this retry times out.
+        await unconfirmedEngine.exitCode.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => throw StateError(
+            uiText(
+              '本地引擎仍在运行，请稍后重试退出。',
+              'The local engine is still running. Try quitting again shortly.',
+            ),
+          ),
+        );
+      }
+      updates.dispose();
       return true;
     } catch (e) {
-      _resumeAfterQuitRefusal('$e'.replaceFirst('Bad state: ', ''));
+      _resumeAfterQuitRefusal(e is StateError ? e.message : '$e');
       return false;
     }
   }

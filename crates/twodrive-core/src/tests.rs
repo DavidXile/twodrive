@@ -175,6 +175,24 @@ fn recovery_completion_fixture(name: &str) -> (TestDatabase, FileRecord, Metadat
 }
 
 #[test]
+fn late_conflict_copy_fences_pending_listings_without_taking_partial_bytes() -> anyhow::Result<()> {
+    let (t, original, copy, cache) = recovery_completion_fixture("copy-during-rewrite");
+    let generation = t.db.begin_directory_refresh("/")?;
+    fs::write(&cache, b"partial")?;
+    t.db.mark_incomplete_write(&original.metadata.remote_id, &cache, Some(7))?;
+    assert!(t.db.complete_missing_conflict_upload(&original, &copy, &cache)?);
+    assert!(!t.db.reconcile_directory_metadata("/", &[], generation)?);
+    let confirmed = t.db.get_by_path(&copy.path)?.unwrap();
+    assert_eq!(confirmed.state, FileState::OnlineOnly);
+    assert!(confirmed.cache_path.is_none());
+    let current = t.db.get_by_path(&original.metadata.path)?.unwrap();
+    assert_eq!(current.state, FileState::Incomplete);
+    assert_eq!(current.cache_path.as_deref(), Some(cache.as_path()));
+    assert_eq!(fs::read(cache)?, b"partial");
+    Ok(())
+}
+
+#[test]
 fn recovery_copy_deleted_before_acknowledgement_is_not_resurrected() {
     let (test, original, copy, cache) = recovery_completion_fixture("copy-deleted-before-ack");
     test.db.upsert_metadata(&copy).unwrap();
@@ -1282,6 +1300,9 @@ fn replacement_rejects_a_target_that_has_moved_without_changing_records() {
 fn replacement_rolls_back_source_deletion_when_target_update_is_ignored() {
     let test = TestDatabase::new("replacement-update-ignored");
     add_file(&test.db, "source", "/source");
+    let cache = test.root.join("source");
+    fs::write(&cache, b"edit").unwrap();
+    test.db.mark_cached("source", &cache).unwrap();
     add_file(&test.db, "target", "/target");
     test.db
         .move_subtree_and_queue("source", "/moved-source")
@@ -2133,6 +2154,86 @@ fn review_upload_supersedes_stale_ancestor_and_parent_but_not_later_deletion() -
 }
 
 #[test]
+fn review_directory_move_fences_both_parents_and_preserves_dirty_children() -> anyhow::Result<()> {
+    let t = TestDatabase::new("directory-move-listing");
+    let db = &t.db;
+    add_dir(db, "left", "/left");
+    add_dir(db, "right", "/right");
+    let old = MetadataEntry::new_dir("snap-old", "/left/old", 1, "v1");
+    db.upsert_metadata(&old)?;
+    let cache = t.root.join("draft");
+    fs::write(&cache, b"new")?;
+    db.create_local_file("draft", "/left/old/draft", &cache)?;
+    db.mark_dirty_with_size("draft", 3)?;
+    let listing = Database::new(db.path());
+    let stale = listing.begin_directory_refresh("/left")?;
+    let root = listing.begin_directory_refresh("/")?;
+    let unrelated = listing.begin_directory_refresh("/right/new0")?;
+    db.move_subtree_and_queue("snap-old", "/right/new")?;
+    let during = listing.begin_directory_refresh("/left")?;
+    let destination = listing.begin_directory_refresh("/right")?;
+    let inside_old = listing.begin_directory_refresh("/left/old/sub")?;
+    let inside_new = listing.begin_directory_refresh("/right/new")?;
+    let moved = MetadataEntry::new_dir("snap-new", "/right/new", 2, "v2");
+    let restarted = Database::new(db.path());
+    restarted.init()?;
+    assert!(restarted.complete_metadata_operation("snap-old", "/right/new", &moved)?);
+    let accepted =
+        listing.reconcile_directory_metadata("/left", std::slice::from_ref(&old), stale)?;
+    let draft = db.get_by_remote_id("draft")?.unwrap();
+    assert_eq!(draft.metadata.path, "/right/new/draft");
+    assert_eq!(draft.state, FileState::Dirty);
+    assert_eq!(fs::read(draft.cache_path.unwrap())?, b"new");
+    assert!(!accepted);
+    assert!(!listing.reconcile_directory_metadata("/left", &[old], during)?);
+    assert!(!listing.reconcile_directory_metadata("/right", &[], destination)?);
+    assert!(!listing.reconcile_directory_metadata("/", &[], root)?);
+    assert!(!listing.reconcile_directory_metadata("/left/old/sub", &[], inside_old)?);
+    assert!(!listing.reconcile_directory_metadata("/right/new", &[], inside_new)?);
+    assert!(listing.reconcile_directory_metadata("/right/new0", &[], unrelated)?);
+    let folder = db.get_by_path("/right/new")?.unwrap();
+    assert_eq!(folder.cloud_remote_id.as_deref(), Some("snap-new"));
+
+    // After the draft is uploaded, a newer listing may report a real deletion.
+    assert!(db.begin_upload(&db.get_by_remote_id("draft")?.unwrap())?);
+    let upload = MetadataEntry::new_file("draft-id", "/right/new/draft", 3, 3, "v3");
+    db.commit_uploaded("draft", "/right/new/draft", &upload, &cache)?;
+    let fresh = listing.begin_directory_refresh("/right")?;
+    assert!(listing.reconcile_directory_metadata("/right", &[], fresh)?);
+    assert!(db.get_by_remote_id("snap-old")?.is_none());
+    assert!(db.get_by_remote_id("draft")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn review_directory_move_tracks_the_acknowledged_source_across_renames() -> anyhow::Result<()> {
+    let t = TestDatabase::new("directory-move-overtaken");
+    let db = &t.db;
+    add_dir(db, "left", "/left");
+    add_dir(db, "middle", "/middle");
+    add_dir(db, "right", "/right");
+    let old = MetadataEntry::new_dir("old", "/left/folder", 1, "v1");
+    db.upsert_metadata(&old)?;
+    let first = db.begin_directory_refresh("/left")?;
+    db.move_subtree_and_queue("old", "/middle/folder")?;
+    db.move_subtree_and_queue("old", "/right/folder")?;
+    let middle = MetadataEntry::new_dir("interim", "/middle/folder", 2, "v2");
+    assert!(!db.complete_metadata_operation("old", &middle.path, &middle)?);
+    assert!(!db.reconcile_directory_metadata("/left", &[old], first)?);
+    let second = db.begin_directory_refresh("/middle")?;
+    let fresh = db.begin_directory_refresh("/left")?;
+    let new = MetadataEntry::new_dir("latest", "/right/folder", 3, "v3");
+    assert!(db.complete_metadata_operation("old", &new.path, &new)?);
+    assert!(!db.reconcile_directory_metadata("/middle", &[middle], second)?);
+    assert!(db.reconcile_directory_metadata("/left", &[], fresh)?);
+    assert!(db.pending_metadata_operations()?.is_empty());
+    let folder = db.get_by_remote_id("old")?.unwrap();
+    assert_eq!(folder.metadata.path, "/right/folder");
+    assert_eq!(folder.cloud_remote_id.as_deref(), Some("latest"));
+    Ok(())
+}
+
+#[test]
 fn review_changed_snapshot_advances_baseline_without_consuming_newer_write() -> anyhow::Result<()> {
     let t = TestDatabase::new("snapshot-upload-reopened");
     let db = &t.db;
@@ -2300,4 +2401,120 @@ fn perf_unpinned_inventory_avoids_rewrites_but_repairs_stale_policy() -> anyhow:
         FileState::Writing
     );
     Ok(())
+}
+
+#[test]
+fn pre_intent_database_retains_pending_bytes_and_never_invents_a_receipt() -> anyhow::Result<()> {
+    let t = TestDatabase::new("pre-intent-upgrade");
+    let cache = t.root.join("local");
+    fs::write(&cache, b"saved")?;
+    let id = "local-upload-fixture";
+    t.db.create_local_file(id, "/save", &cache)?;
+    t.db.mark_dirty_with_size(id, 5)?;
+    assert!(t.db.begin_upload(&t.db.get_by_remote_id(id)?.unwrap())?);
+    t.db.queue_remote_delete("other", "/other")?;
+    // Rebuild only the pre-migration schema differences with live queued data.
+    Connection::open(t.db.path())?.execute_batch(
+        "DROP INDEX idx_pending_delta_delete;
+         DROP INDEX idx_pending_deletes_local;
+         DROP INDEX idx_files_cache_status_v2;
+         CREATE INDEX idx_files_cache_status ON files(path)
+          WHERE cache_path IS NOT NULL OR state IN ('writing','dirty','uploading','conflict','error');
+         ALTER TABLE files DROP COLUMN pending_delta_delete_id;
+         ALTER TABLE files DROP COLUMN upload_create_sha256;
+         ALTER TABLE pending_deletes DROP COLUMN upload_create_sha256;",
+    )?;
+    let reopened = Database::new(t.db.path());
+    reopened.init()?;
+    reopened.init()?;
+    let record = reopened.get_by_remote_id(id)?.unwrap();
+    assert_eq!(record.state, FileState::Uploading);
+    assert_eq!(record.cache_path.as_deref(), Some(cache.as_path()));
+    assert!(!reopened.has_create_intent(id, "/save", &cache, "unknown", false)?);
+    assert_eq!(
+        reopened.pending_delete_by_id("other")?.unwrap().path,
+        "/other"
+    );
+    assert!(reopened.settled_delta_deletions()?.is_empty());
+    assert_eq!(fs::read(cache)?, b"saved");
+    Ok(())
+}
+
+#[test]
+fn shallow_refresh_cannot_retire_an_incomplete_file_or_its_parent() -> anyhow::Result<()> {
+    let t = TestDatabase::new("shallow-incomplete");
+    let db = &t.db;
+    db.upsert_metadata(&MetadataEntry::new_dir("folder", "/folder", 1, "v1"))?;
+    let cache = t.root.join("partial");
+    let id = "local-upload-partial";
+    fs::write(&cache, b"part")?;
+    db.create_local_file(id, "/folder/file", &cache)?;
+    db.mark_incomplete_write(id, &cache, Some(4))?;
+    db.reconcile_directory_metadata("/", &[], db.begin_directory_refresh("/")?)?;
+    let other = MetadataEntry::new_file("foreign", "/folder/file", 8, 2, "v2");
+    db.reconcile_directory_metadata("/folder", &[other], db.begin_directory_refresh("/folder")?)?;
+    let kept = db.get_by_path("/folder/file")?.unwrap();
+    assert!(db.get_by_path("/folder")?.is_some());
+    assert_eq!(kept.state, FileState::Incomplete);
+    assert_eq!(kept.metadata.remote_id, id);
+    assert!(!db.begin_upload(&kept)?);
+    assert_eq!(db.prune_cache(0)?, 0);
+    assert_eq!(fs::read(cache)?, b"part");
+    Ok(())
+}
+
+#[test]
+fn empty_delta_repairs_stale_pins_without_rewriting_unchanged_rows() {
+    let test = TestDatabase::new("empty-delta-pins");
+    let db = &test.db;
+    let conn = Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<5000)
+         INSERT INTO files(remote_id,cloud_remote_id,path,parent_path,name,is_dir,size,modified_unix,etag,state)
+         SELECT 'id'||i,'cloud'||i,'/file'||i,'/','file'||i,0,4,1,'v1','online_only' FROM ids;
+         CREATE TABLE pin_writes(id TEXT);
+         CREATE TRIGGER log_pin_write AFTER UPDATE OF pin_origin_remote_id ON files
+         BEGIN INSERT INTO pin_writes VALUES(NEW.remote_id); END;"
+    ).unwrap();
+    let count = || {
+        conn.query_row("SELECT count(*) FROM pin_writes", [], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap()
+    };
+    db.upsert_metadata_batch([]).unwrap();
+    let empty = count();
+    conn.execute("DELETE FROM pin_writes", []).unwrap();
+    // Use the conditional deletion API and final batch from the delta worker.
+    for i in 1..=8 {
+        let r = db.get_by_remote_id(&format!("id{i}")).unwrap().unwrap();
+        db.apply_delta_deletion(&r).unwrap();
+    }
+    let deletes = count();
+    db.upsert_metadata_batch([]).unwrap();
+    assert_eq!((empty, deletes, count()), (0, 0, 0));
+
+    add_dir(db, "p", "/folder");
+    add_file(db, "child", "/folder/child");
+    add_file(db, "dirty", "/folder/dirty");
+    db.mark_dirty_with_size("dirty", 7).unwrap();
+    // Simulate a legacy process stopping between policy commit and repair.
+    conn.execute_batch(
+        "UPDATE files SET pin_explicit=1 WHERE remote_id='p';
+         UPDATE files SET release_pending=1 WHERE remote_id IN ('child','dirty');
+         DELETE FROM pin_writes;",
+    )
+    .unwrap();
+    let reopened = Database::new(db.path());
+    reopened.upsert_metadata_batch([]).unwrap();
+    let child = reopened.get_by_remote_id("child").unwrap().unwrap();
+    assert_eq!(child.pin_origin_remote_id.as_deref(), Some("p"));
+    assert_eq!(child.state, FileState::Hydrating);
+    let dirty = reopened.get_by_remote_id("dirty").unwrap().unwrap();
+    assert_eq!(dirty.state, FileState::Dirty);
+    assert!(dirty.effective_pinned());
+    assert_eq!(reopened.pending_release_count("/folder").unwrap(), 0);
+    assert_eq!(count(), 3);
+    reopened.upsert_metadata_batch([]).unwrap();
+    assert_eq!(count(), 3);
 }

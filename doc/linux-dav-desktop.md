@@ -21,6 +21,9 @@ connection or synchronization failures keep the error icon.
 - Each backup mode keeps its own confirmation history. A matching filename and identical contents do not authorize replacing an existing file. If an older manifest lost its original baseline, inspect the destination before choosing a new empty backup location.
 - Before removing or signing out of an account, finish pending writes and resolve saved recovery files. Editing the connection name does not clear pending work or reset the backup strategy.
 - The Linux Google system route consults the desktop portal when proxy variables are absent. Reconnect after a proxy change. Windows keeps its system proxy support. See the [Google guide](google-drive-dev.md).
+- A backup with no prior receipt cannot claim a file just because its contents match. After a rejected update, the client retains the old version for verification and removes the outdated success indication. Review unresolved changes before switching accounts, providers or roots.
+- The editable bridge keeps first-seen versions in a private SQLite database. It archives old JSON during migration. If the two sources disagree, keep both and resolve pending work before switching versions. Before downgrading, stop writes and preserve the matching database, queue, private recovery files and unsent content together.
+- Windows can prepare up to four unrelated native reads concurrently. Linux keeps its separate FUSE recovery and sleep handling. For an incomplete FUSE save, follow the [recovery guidance](usage.md#interrupted-downloads-and-metadata-refreshes).
 - See the [incident log](incidents.md) for reproduction details, synthetic benchmarks and verification limits.
 
 ## User interface

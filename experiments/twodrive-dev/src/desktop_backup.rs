@@ -30,7 +30,15 @@ pub struct Folder {
 struct Record {
     hash: String,
     etag: Option<String>,
+    // Original-path receipts carry both tokens. Snapshot providers can
+    // legitimately rotate both on each successful save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_id: Option<String>,
     intent: Option<String>,
+    // A failed preflight invalidates the displayed confirmation, but does
+    // not authorize recovery as if an upload had actually been sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_recheck: bool,
     #[serde(default)]
     fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,7 +53,7 @@ struct VersionIntent {
 }
 impl Record {
     fn is_confirmed(&self) -> bool {
-        !self.hash.is_empty() && self.intent.is_none()
+        !self.hash.is_empty() && self.intent.is_none() && !self.needs_recheck
     }
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -559,6 +567,67 @@ fn ensure_directory(
     }
     Ok(())
 }
+fn verify_backup_bytes(
+    backend: &Backend,
+    entry: &MetadataEntry,
+    expected_hash: &str,
+    paused: &Path,
+) -> anyhow::Result<()> {
+    ensure!(!expected_hash.is_empty(), "原备份缺少摘要，未覆盖");
+    let mut digest = HashWriter(Sha256::new());
+    let size = backend.download_to(&entry.remote_id, &mut digest, &mut |_| {
+        ensure!(!paused.exists(), "同步已暂停");
+        Ok(())
+    })?;
+    ensure!(
+        size == entry.size && format!("{:x}", digest.0.finalize()) == expected_hash,
+        "远端版本发生冲突，未覆盖；请检查备份目标"
+    );
+    let current = backend.entry(&entry.path)?;
+    ensure!(
+        !current.is_dir
+            && current.path == entry.path
+            && current.remote_id == entry.remote_id
+            && current.etag == entry.etag
+            && current.size == entry.size,
+        "核对期间备份目标已改变，未覆盖"
+    );
+    Ok(())
+}
+
+fn check_backup_target(
+    backend: &Backend,
+    dest: &str,
+    record: &mut Record,
+    current: Option<&MetadataEntry>,
+    paused: &Path,
+) -> anyhow::Result<()> {
+    let Some(current) = current else {
+        ensure!(
+            record.remote_id.is_none() && record.etag.is_none(),
+            "远端文件已移除，未重新创建"
+        );
+        return Ok(());
+    };
+    ensure!(
+        !current.is_dir
+            && current.path == dest
+            && !current.remote_id.is_empty()
+            && !current.etag.is_empty()
+            && record.etag.as_ref() == Some(&current.etag),
+        "远端版本发生冲突，未覆盖；请检查备份目标"
+    );
+    if let Some(id) = &record.remote_id {
+        ensure!(id == &current.remote_id, "备份目标身份已改变，未覆盖");
+    } else {
+        // Older manifests stored only the ETag. Upgrade lazily on the first
+        // write and verify the previously confirmed bytes, never the new ones.
+        verify_backup_bytes(backend, current, &record.hash, paused)?;
+        record.remote_id = Some(current.remote_id.clone());
+    }
+    Ok(())
+}
+
 fn reconcile_intent(
     backend: &Backend,
     dest: &str,
@@ -570,29 +639,30 @@ fn reconcile_intent(
         // same-content foreign object is not an acknowledgement of our write.
         return Ok(());
     }
-    if let Some(intent) = &record.intent {
+    if let Some(intent) = record.intent.clone() {
         // The previous process may have died after the provider committed upload.
-        if let Some(meta) = backend.get_metadata_by_path(dest)?
+        let current = backend.get_metadata_by_path(dest)?;
+        if let Some(meta) = &current
             && Some(&meta.etag) != record.etag.as_ref()
         {
             // A legacy intent can predate a rejected preflight. Even after a
             // successful preflight, a racing create could own these same bytes.
             // Only the original session/journal may acknowledge a first create.
             ensure!(
-                record.etag.is_some() && backend.capabilities().conditional_upload,
+                record.etag.is_some()
+                    && backend.capabilities().conditional_upload
+                    && !meta.is_dir
+                    && meta.path == dest
+                    && !meta.etag.is_empty()
+                    && !meta.remote_id.is_empty()
+                    && record.remote_id.as_ref() == Some(&meta.remote_id),
                 "远端版本发生冲突，未覆盖；请检查备份目标"
             );
-            let mut digest = HashWriter(Sha256::new());
-            backend.download_path_to(dest, &mut digest, &mut |_| {
-                ensure!(!paused.exists(), "同步已暂停");
-                Ok(())
-            })?;
-            ensure!(
-                &format!("{:x}", digest.0.finalize()) == intent,
-                "远端版本发生冲突，未覆盖；请检查备份目标"
-            );
-            record.hash = intent.clone();
-            record.etag = Some(meta.etag);
+            verify_backup_bytes(backend, meta, &intent, paused)?;
+            record.hash = intent;
+            record.etag = Some(meta.etag.clone());
+        } else {
+            check_backup_target(backend, dest, record, current.as_ref(), paused)?;
         }
         record.intent = None;
     }
@@ -653,6 +723,32 @@ fn confirm_version(record: &mut Record, entry: &MetadataEntry) {
     record.etag = Some(entry.etag.clone());
 }
 
+fn confirm_original(
+    record: &mut Record,
+    dest: &str,
+    hash: String,
+    entry: MetadataEntry,
+    conditional: bool,
+) -> anyhow::Result<()> {
+    ensure!(
+        !entry.is_dir
+            && entry.path == dest
+            && !entry.remote_id.is_empty()
+            && !entry.etag.is_empty()
+            && (!conditional
+                || record
+                    .remote_id
+                    .as_ref()
+                    .is_none_or(|id| id == &entry.remote_id)),
+        "备份回执与目标不符，未确认"
+    );
+    record.hash = hash;
+    record.etag = Some(entry.etag);
+    record.remote_id = Some(entry.remote_id);
+    record.intent = None;
+    Ok(())
+}
+
 fn save_version(
     backend: &Backend,
     state: &State,
@@ -695,7 +791,10 @@ fn resume_matching_create(
     source_hash: &str,
     resume: impl FnOnce() -> anyhow::Result<Option<twodrive_dev::model::MetadataEntry>>,
 ) -> anyhow::Result<Option<twodrive_dev::model::MetadataEntry>> {
-    if record.etag.is_none() && record.intent.as_deref() == Some(source_hash) {
+    if record.etag.is_none()
+        && record.remote_id.is_none()
+        && record.intent.as_deref() == Some(source_hash)
+    {
         resume()
     } else {
         Ok(None)
@@ -862,6 +961,7 @@ fn run_scans(
                         let fingerprint = format!("{}:{:?}", info.len(), info.modified()?);
                         if manifest.files.get(&dest).is_some_and(|r| {
                             r.fingerprint == fingerprint
+                                && !r.needs_recheck
                                 && r.intent.is_none()
                                 && r.version_intent.is_none()
                         }) {
@@ -943,14 +1043,17 @@ fn run_scans(
                                 reconcile_intent(&backend, &dest, record, &paused)?;
                                 if record.hash != hash || (journaled && record.intent.is_some()) {
                                     let etag = record.etag.clone();
-                                    uploaded = Some(backend.upload_backup_path_with_intent(
+                                    let attempt = backend.upload_backup_path_checked(
                                         &dest,
                                         &spool,
                                         etag.as_deref(),
                                         progress,
-                                        || {
-                                            manifest.files.get_mut(&dest).unwrap().intent =
-                                                Some(hash.clone());
+                                        |current| {
+                                            let record = manifest.files.get_mut(&dest).unwrap();
+                                            check_backup_target(
+                                                &backend, &dest, record, current, &paused,
+                                            )?;
+                                            record.intent = Some(hash.clone());
                                             if was_confirmed {
                                                 confirmed_files -= 1;
                                                 was_confirmed = false;
@@ -961,20 +1064,50 @@ fn run_scans(
                                             }
                                             s.save("manifest.json", &manifest)
                                         },
-                                    )?);
+                                    );
+                                    if attempt.is_err() && was_confirmed {
+                                        // Preflight did not invoke the save-intent callback.
+                                        // Retain the old ID, ETag and digest for a safe retry.
+                                        manifest.files.get_mut(&dest).unwrap().needs_recheck = true;
+                                        recent.retain(|item| {
+                                            logical_path(item) != Some(dest.as_str())
+                                        });
+                                        manifest.recent = recent_paths(&recent);
+                                        s.save("manifest.json", &manifest)?;
+                                    }
+                                    uploaded = Some(attempt?);
+                                } else if record.needs_recheck {
+                                    // The local file reverted to its old bytes. A previous
+                                    // rejection means its remote baseline is no longer assured.
+                                    let current = backend.get_metadata_by_path(&dest)?;
+                                    check_backup_target(
+                                        &backend,
+                                        &dest,
+                                        record,
+                                        current.as_ref(),
+                                        &paused,
+                                    )?;
                                 }
                             }
                             uploaded
                         };
                         let record = manifest.files.get_mut(&dest).unwrap();
-                        let uploaded_size = uploaded.map(|uploaded| {
+                        let uploaded_size = if let Some(entry) = uploaded {
+                            let size = entry.size;
                             if !versioned {
-                                record.hash = hash;
-                                record.etag = Some(uploaded.etag);
-                                record.intent = None;
+                                confirm_original(
+                                    record,
+                                    &dest,
+                                    hash,
+                                    entry,
+                                    backend.capabilities().conditional_upload,
+                                )?;
                             }
-                            uploaded.size
-                        });
+                            Some(size)
+                        } else {
+                            None
+                        };
+                        record.needs_recheck = false;
                         record.fingerprint = fingerprint;
                         let newly_confirmed = !was_confirmed && record.is_confirmed();
                         if newly_confirmed {
@@ -1237,6 +1370,11 @@ mod tests {
             etag: Some("old".into()),
             ..Default::default()
         };
+        // Old unconfirmed updates with no identity cannot safely adopt
+        // a different ETag based only on the pending bytes.
+        assert!(reconcile_intent(&backend, "/backup/file", &mut record, &pause).is_err());
+        assert_eq!(record.intent.as_ref(), Some(&hash));
+        record.remote_id = Some(entry.remote_id.clone());
         reconcile_intent(&backend, "/backup/file", &mut record, &pause).unwrap();
         assert_eq!(record.hash, hash);
         assert_eq!(record.etag.as_deref(), Some(entry.etag.as_str()));
@@ -1827,22 +1965,16 @@ mod tests {
         let old = provider
             .upload("/backup/file.txt", b"old content".to_vec())
             .unwrap();
-        directory.save("manifest.json",&json!({"binding":"fixture","files":{"/backup/file.txt":{"hash":"previous","etag":old.etag,"intent":null}}})).unwrap();
-        let stop = directory.dir.join("folders.json");
-        provider.before_mutation = Some(Arc::new(move || {
-            fs::write(&stop, b"stop disposable worker")?;
-            Ok(())
-        }));
-        assert!(
-            run(
-                &state,
-                &profile,
-                Backend::new(provider.clone()),
-                "fixture".into(),
-                vec![]
+        directory
+            .save(
+                "manifest.json",
+                &json!({"binding":"fixture","files":{"/backup/file.txt":{
+            "hash": format!("{:x}", Sha256::digest(b"old content")),
+            "etag":old.etag,"intent":null}}}),
             )
-            .is_err()
-        );
+            .unwrap();
+        let report = review_scan(&state, &profile, &provider).unwrap();
+        assert_eq!(report["state"], "idle", "{report}");
         let entries = provider.list_directory("/backup").unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "/backup/file.txt");
@@ -2107,6 +2239,129 @@ mod tests {
     }
 
     #[test]
+    fn backup_strategy_roundtrip_must_not_overwrite_a_new_object_with_the_same_etag()
+    -> anyhow::Result<()> {
+        for conditional in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (state, mut profile, mut provider) = review_backup(temp.path())?;
+            provider.caps.conditional_upload = conditional;
+            let path = "/backup/file.txt";
+            assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+            let original = provider.get_metadata_by_path(path)?.unwrap();
+            profile
+                .options
+                .insert("backup_strategy".into(), json!("versioned"));
+            fs::write(temp.path().join("source/file.txt"), b"BB")?;
+            assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+            provider.rename(&original.remote_id, "/backup/old.txt")?;
+            let other = provider.upload(path, b"external".to_vec())?;
+            assert_ne!(original.remote_id, other.remote_id);
+            assert_eq!(original.etag, other.etag);
+            profile
+                .options
+                .insert("backup_strategy".into(), json!("replace"));
+            let result = review_scan(&state, &profile, &provider)?;
+            assert_eq!(provider.download(&other.remote_id)?, b"external");
+            assert_eq!(result["state"], "error");
+            assert_eq!(provider.download(&original.remote_id)?, b"A");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_lost_update_must_not_adopt_a_new_object_with_the_same_bytes() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, profile, mut provider) = review_backup(temp.path())?;
+        provider.caps.conditional_upload = true;
+        let path = "/backup/file.txt";
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "idle");
+        let original = provider.get_metadata_by_path(path)?.unwrap();
+        let other = provider.clone();
+        provider.before_mutation = Some(Arc::new(move || {
+            other.rename(&original.remote_id, "/backup/old.txt")?;
+            let foreign = other.upload(path, b"other".to_vec())?;
+            other.upload_with_etag(path, b"BB".to_vec(), Some(&foreign.etag))?;
+            Ok(())
+        }));
+        fs::write(temp.path().join("source/file.txt"), b"BB")?;
+        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "error");
+        provider.before_mutation = None;
+        let replacement = provider.get_metadata_by_path(path)?.unwrap();
+        fs::write(temp.path().join("source/file.txt"), b"CCC")?;
+        let retry = review_scan(&state, &profile, &provider)?;
+        assert_eq!(provider.download(&replacement.remote_id)?, b"BB");
+        assert_eq!(retry["state"], "error");
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_acknowledged_snapshot_may_rotate_the_backup_identity() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let backend = Backend::new(OpaqueProvider::default());
+        let path = "/backup/file.txt";
+        let paused = temp.path().join("paused");
+        let mut record = Record {
+            hash: "first".into(),
+            remote_id: Some("snapshot-1".into()),
+            etag: Some("version-1".into()),
+            intent: Some("second".into()),
+            ..Default::default()
+        };
+        let next = MetadataEntry::new_file("snapshot-2", path, 2, 1, "version-2");
+        assert!(check_backup_target(&backend, path, &mut record, Some(&next), &paused).is_err());
+        assert!(confirm_original(&mut record, path, "second".into(), next.clone(), true).is_err());
+        assert_eq!(record.remote_id.as_deref(), Some("snapshot-1"));
+        assert_eq!(record.intent.as_deref(), Some("second"));
+        confirm_original(&mut record, path, "second".into(), next.clone(), false)?;
+        assert!(record.intent.is_none());
+        assert_eq!(record.remote_id.as_deref(), Some("snapshot-2"));
+        assert_eq!(record.etag.as_deref(), Some("version-2"));
+        check_backup_target(&backend, path, &mut record, Some(&next), &paused)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_backup_checks_original_digest_before_learning_the_id() -> anyhow::Result<()> {
+        for replaced in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (state, profile, provider) = review_backup(temp.path())?;
+            let path = "/backup/file.txt";
+            let original = provider.upload(path, b"A".to_vec())?;
+            let dir = directory(&state, &profile)?;
+            dir.save(
+                "manifest.json",
+                &json!({
+                    "binding":"fixture",
+                    "files":{(path):{"hash":format!("{:x}",Sha256::digest(b"A")),
+                        "etag":original.etag,"intent":null}}
+                }),
+            )?;
+            if replaced {
+                provider.rename(&original.remote_id, "/backup/old.txt")?;
+                let replacement = provider.upload(path, b"external".to_vec())?;
+                assert_ne!(replacement.remote_id, original.remote_id);
+                assert_eq!(replacement.etag, original.etag);
+            }
+            fs::write(temp.path().join("source/file.txt"), b"BB")?;
+            let result = review_scan(&state, &profile, &provider)?;
+            let current = provider.get_metadata_by_path(path)?.unwrap();
+            let manifest: Value = dir.read("manifest.json")?;
+            if replaced {
+                assert_eq!(result["state"], "error");
+                assert_eq!(provider.download(&current.remote_id)?, b"external");
+                assert!(manifest["files"][path]["remote_id"].is_null());
+                assert!(manifest["files"][path]["intent"].is_null());
+            } else {
+                assert_eq!(result["state"], "idle");
+                assert_eq!(provider.download(&current.remote_id)?, b"BB");
+                assert_eq!(manifest["files"][path]["remote_id"], current.remote_id);
+                assert_eq!(manifest["files"][path]["etag"], current.etag);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn review_switching_back_still_refuses_external_changes() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let (state, mut profile, provider) = review_backup(temp.path())?;
@@ -2123,7 +2378,16 @@ mod tests {
         profile
             .options
             .insert("backup_strategy".into(), json!("replace"));
-        assert_eq!(review_scan(&state, &profile, &provider)?["state"], "error");
+        for attempt in 0..3 {
+            if attempt == 2 {
+                // A local revert cannot hide the unresolved external edit.
+                fs::write(temp.path().join("source/file.txt"), b"A")?;
+            }
+            let rejected = review_scan(&state, &profile, &provider)?;
+            assert_eq!(rejected["state"], "error");
+            assert_eq!(rejected["confirmed_files"], 0);
+            assert_eq!(rejected["recent"], json!([]));
+        }
         let manifest: Manifest = directory(&state, &profile)?.read("manifest.json")?;
         let record = &manifest.files[&original.path];
         assert_eq!(record.etag.as_ref(), Some(&original.etag));

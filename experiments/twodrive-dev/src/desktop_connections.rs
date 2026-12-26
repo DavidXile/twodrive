@@ -1080,6 +1080,14 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("file"), br#"{"Dirty":true}"#)?;
 
+        // Reusing a profile ID must not strand the previous private cache.
+        for (field, value) in [("kind", "icloud"), ("root_path", "/other")] {
+            let mut changed = info.clone();
+            changed[field] = json!(value);
+            let error = review_call(&mut app, "save_profile", changed).unwrap_err();
+            assert!(error.to_string().contains("缓存"));
+            assert_eq!(app.profile("edited")?.revision, old.revision);
+        }
         info["name"] = json!("After");
         review_call(&mut app, "save_profile", info)?;
         let edited = app.profile("edited")?;

@@ -310,7 +310,7 @@ impl App {
         let cache = self.cache(p, CacheRequest::Inspect)?;
         ensure!(
             cache["pending"] == 0 && cache["recovery_files"].as_u64().unwrap_or(0) == 0,
-            "此连接有待上传或恢复的缓存，请先处理后再移除配置或退出登录"
+            "此连接有待上传或恢复的缓存，请先处理后再切换账户或根目录、移除配置或退出登录"
         );
         Ok(())
     }
@@ -366,6 +366,7 @@ impl App {
                 matches!(
                     r.state,
                     FileState::Writing
+                        | FileState::Incomplete
                         | FileState::Dirty
                         | FileState::Uploading
                         | FileState::Conflict
@@ -381,7 +382,7 @@ impl App {
             .filter_map(|p| fs::metadata(p).ok())
             .map(|m| m.len())
             .sum();
-        let mut waiting: Vec<_> = records.iter().filter(|r| matches!(r.state, FileState::Writing | FileState::Dirty | FileState::Uploading | FileState::Conflict | FileState::Error)).take(30).map(|r| json!({"name":r.metadata.name,"path":r.metadata.path,"kind":"upload","state":if matches!(r.state, FileState::Conflict | FileState::Error) {"需要处理"} else {"等待同步"},"bytes_done":0,"bytes_total":r.metadata.size})).collect();
+        let mut waiting: Vec<_> = records.iter().filter(|r| matches!(r.state, FileState::Writing | FileState::Incomplete | FileState::Dirty | FileState::Uploading | FileState::Conflict | FileState::Error)).take(30).map(|r| json!({"name":r.metadata.name,"path":r.metadata.path,"kind":"upload","state":if matches!(r.state, FileState::Incomplete | FileState::Conflict | FileState::Error) {"需要处理"} else {"等待同步"},"bytes_done":0,"bytes_total":r.metadata.size})).collect();
         waiting.extend(deletes.iter().take(30_usize.saturating_sub(waiting.len())).map(|d| json!({
             "name":d.path.rsplit('/').next().unwrap_or(""),"kind":"delete",
             "state":if matches!(d.failure_kind, Some(twodrive_core::DeleteFailureKind::Permission | twodrive_core::DeleteFailureKind::Authentication | twodrive_core::DeleteFailureKind::Rejected)) {"云端删除被拒绝，任务已保留"} else {"本地已删除，云端删除待确认"},
@@ -925,7 +926,13 @@ impl App {
                 providers::retain_secrets(&mut p, previous, a["clear_password"] == true);
                 providers::prepare(&mut p, &self.state)?;
                 providers::validate(&p)?;
-                providers::retain_backup_strategy(&mut p, previous)?;
+                if let Some(old) = previous {
+                    if providers::same_profile_identity(&p, old)? {
+                        providers::retain_backup_strategy(&mut p, old)?;
+                    } else {
+                        self.ensure_profile_cache_resolved(old)?;
+                    }
+                }
                 self.native_runtime
                     .retain_profile_binding(&self.state, previous, &mut p)?;
                 let mut next = self.config.clone();
@@ -1638,6 +1645,22 @@ mod tests {
             app.cache(&active, CacheRequest::Clear).unwrap()["deletes_pending"],
             1
         );
+        db.remove_pending_delete("private-cloud-id").unwrap();
+        let partial = directory.join("incomplete");
+        fs::write(&partial, b"partial").unwrap();
+        db.create_local_file("local-upload-partial", "/save", &partial)
+            .unwrap();
+        db.mark_incomplete_write("local-upload-partial", &partial, Some(7))
+            .unwrap();
+        let report = app.cache(&active, CacheRequest::Status).unwrap();
+        assert_eq!(report["pending"], 1);
+        assert_eq!(report["waiting"][0]["state"], "需要处理");
+        assert!(app.ensure_profile_cache_resolved(&active).is_err());
+        assert_eq!(
+            app.cache(&active, CacheRequest::Clear).unwrap()["pending"],
+            1
+        );
+        assert_eq!(fs::read(partial).unwrap(), b"partial");
     }
     #[test]
     fn connected_account_can_manage_other_profiles_without_changing_active_revision() {

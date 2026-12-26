@@ -161,12 +161,14 @@ impl CloudBackend for OneDrive {
         Ok(self.graph.list_all()?.into_iter().map(entry).collect())
     }
     fn list_delta(&self, cursor: Option<&str>) -> anyhow::Result<DeltaResult> {
-        let d = self.graph.list_delta(cursor)?;
-        Ok(DeltaResult {
-            entries: d.entries.into_iter().map(entry).collect(),
-            deleted_remote_ids: d.deleted_remote_ids,
-            delta_link: d.delta_link,
-        })
+        self.graph.list_delta(cursor)
+    }
+    fn list_delta_checked(
+        &self,
+        cursor: Option<&str>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<DeltaResult> {
+        self.graph.list_delta_checked(cursor, check)
     }
     fn get_metadata(&self, id: &str) -> anyhow::Result<Option<MetadataEntry>> {
         Ok(self.graph.get_metadata(id)?.map(entry))

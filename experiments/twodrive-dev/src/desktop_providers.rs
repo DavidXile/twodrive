@@ -155,26 +155,27 @@ pub fn retain_secrets(p: &mut Profile, previous: Option<&Profile>, clear: bool) 
         p.options.clear();
     }
 }
-/// Only save_backups may change the strategy. Compare the prepared fields
-/// because the provider supplies defaults for login directories and roots.
-pub(super) fn retain_backup_strategy(
-    p: &mut Profile,
-    previous: Option<&Profile>,
-) -> anyhow::Result<()> {
-    let Some(old) = previous.filter(|old| old.id == p.id && old.kind == p.kind) else {
-        return Ok(());
-    };
+/// Compare the prepared fields because providers supply default roots and login paths.
+pub(super) fn same_profile_identity(p: &Profile, old: &Profile) -> anyhow::Result<bool> {
+    if old.id != p.id || old.kind != p.kind {
+        return Ok(false);
+    }
+    let d = descriptor(&p.kind)?;
+    Ok(d["identity_fields"].as_array().is_some_and(|fields| {
+        fields.iter().all(|f| {
+            f.as_str()
+                .is_some_and(|key| p.option(key) == old.option(key))
+        })
+    }))
+}
+
+/// Only save_backups may change the strategy. Called after matching identities.
+pub(super) fn retain_backup_strategy(p: &mut Profile, old: &Profile) -> anyhow::Result<()> {
     let mode = old.option("backup_strategy");
     let d = descriptor(&p.kind)?;
     if d["capabilities"]["backup"] == true
         && (mode == "replace"
             || (mode == "versioned" && d["capabilities"]["versioned_backup"] == true))
-        && d["identity_fields"].as_array().is_some_and(|fields| {
-            fields.iter().all(|f| {
-                f.as_str()
-                    .is_some_and(|key| p.option(key) == old.option(key))
-            })
-        })
     {
         p.options.insert("backup_strategy".into(), json!(mode));
     }

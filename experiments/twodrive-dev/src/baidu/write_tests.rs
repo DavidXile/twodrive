@@ -429,6 +429,68 @@ mod review {
     }
 
     #[test]
+    fn review_baidu_conflict_refreshes_only_the_same_object() -> anyhow::Result<()> {
+        for replaced in [false, true] {
+            let f = Writes::new();
+            let first = f.put("/a", b"A", None)?;
+            let backend = mount(&f);
+            let db = Database::new(f.root.path().join("review.sqlite3"));
+            db.init()?;
+            let cache = f.root.path().join("local");
+            let id = "local-upload-conflict";
+            std::fs::write(&cache, b"CCC")?;
+            db.create_local_file(id, "/a", &cache)?;
+            db.mark_dirty_with_size(id, 3)?;
+            db.bind_cloud_identity(id, &first.remote_id, &first.etag)?;
+            {
+                let mut cloud = f.cloud.lock().unwrap();
+                let remote = cloud.files.get_mut("/a").unwrap();
+                remote.data = b"BB".to_vec();
+                if replaced {
+                    remote.id = 99;
+                }
+            }
+            let winner = backend.get_metadata_by_path("/a")?.unwrap();
+            assert_ne!(winner.remote_id, first.remote_id);
+            assert_eq!(
+                backend.same_file_identity(&first.remote_id, &winner.remote_id),
+                !replaced
+            );
+            assert_eq!(backend.get_metadata(&first.remote_id)?.is_none(), replaced);
+            let stale = db.begin_directory_refresh("/")?;
+            assert_eq!(twodrive_fs::recover_dirty_uploads(&db, &backend)?, 1);
+            assert!(!db.reconcile_directory_metadata("/", &[first], stale)?);
+            if replaced {
+                // A different fs_id at the same name never inherits the old local ID.
+                assert!(db.get_by_remote_id(id)?.is_none());
+                let generation = db.begin_directory_refresh("/")?;
+                let entries = backend.directory_metadata("/")?;
+                assert!(db.reconcile_directory_metadata("/", &entries, generation)?);
+            }
+            let original = db.get_by_path("/a")?.unwrap();
+            assert_eq!(original.metadata.remote_id == id, !replaced);
+            assert_eq!(original.cloud_remote_id.as_ref(), Some(&winner.remote_id));
+            assert_eq!(original.metadata.etag, winner.etag);
+            assert_eq!(original.state, twodrive_core::FileState::OnlineOnly);
+            assert!(original.cache_path.is_none());
+            let posts = f.posts.load(Ordering::Relaxed);
+            assert_eq!(twodrive_fs::recover_dirty_uploads(&db, &backend)?, 0);
+            assert_eq!(f.posts.load(Ordering::Relaxed), posts);
+            assert!(db.pending_deletes()?.is_empty());
+            let cloud = f.cloud.lock().unwrap();
+            assert_eq!(cloud.files.len(), 2);
+            assert_eq!(cloud.files["/a"].data, b"BB");
+            let (path, copy) = cloud.files.iter().find(|(p, _)| *p != "/a").unwrap();
+            assert!(path.contains("TwoDrive conflict"));
+            assert_eq!(copy.data, b"CCC");
+            let local = db.get_by_path(path)?.unwrap();
+            assert_eq!(local.cache_path.as_ref(), Some(&cache));
+            assert_eq!(std::fs::read(&cache)?, b"CCC");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn review_baidu_overlapping_save_never_deletes_current_remote() -> anyhow::Result<()> {
         let f = Writes::new();
         let backend = mount(&f);

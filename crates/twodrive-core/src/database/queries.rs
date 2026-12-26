@@ -8,7 +8,7 @@ const CACHE_STATUS_RECORDS_SQL: &str = r#"
     SELECT remote_id, path, parent_path, name, is_dir, size, modified_unix, etag, state, cache_path, cache_accessed_unix, pin_explicit, pin_origin_remote_id, pin_inheritance_blocked, cloud_remote_id, local_mode
     FROM files
     WHERE cache_path IS NOT NULL
-       OR state IN ('writing', 'dirty', 'uploading', 'conflict', 'error')
+       OR state IN ('writing', 'incomplete', 'dirty', 'uploading', 'conflict', 'error')
     ORDER BY path
 "#;
 
@@ -193,6 +193,7 @@ mod cache_status_tests {
             ("hydrating", "hydrating", false),
             ("hydrating_cached", "hydrating", true),
             ("writing", "writing", false),
+            ("incomplete", "incomplete", false),
             ("dirty", "dirty", false),
             ("uploading", "uploading", false),
             ("conflict", "conflict", false),
@@ -216,13 +217,14 @@ mod cache_status_tests {
                 "dirty",
                 "error",
                 "hydrating_cached",
+                "incomplete",
                 "pinned",
                 "uploading",
                 "writing"
             ]
         );
         // The new display filter must not change the full recovery inventory.
-        assert_eq!(db.all_records()?.len(), 10);
+        assert_eq!(db.all_records()?.len(), 11);
         Ok(())
     }
 
@@ -239,7 +241,7 @@ mod cache_status_tests {
         assert!(
             details
                 .iter()
-                .any(|detail| detail.contains("idx_files_cache_status")),
+                .any(|detail| detail.contains("idx_files_cache_status_v2")),
             "{details:?}"
         );
         Ok(())
